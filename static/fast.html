@@ -1,0 +1,105 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+  <title>Odysseus</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpath d='M16 4L16 22L6 22Z' fill='%237c8cff'/%3E%3Cpath d='M16 8L16 22L24 22Z' fill='%237c8cff' opacity='0.6'/%3E%3Cpath d='M4 24Q10 20 16 24Q22 28 28 24' stroke='%237c8cff' stroke-width='2.5' fill='none' stroke-linecap='round'/%3E%3C/svg%3E">
+  <meta name="theme-color" content="#0f1115">
+  <meta name="format-detection" content="telephone=no, date=no, address=no, email=no">
+  <script nonce="{{CSP_NONCE}}">
+  // The user's Odysseus theme (saved by the full app, same origin) from the
+  // first paint, so the page never flashes another palette.
+  (function () {
+    try {
+      var t = JSON.parse(localStorage.getItem('odysseus-theme'));
+      var c = t && t.colors;
+      if (t && (t.name === 'dark' || t.name === 'light') && !localStorage.getItem('odysseus-ui-design-palette-done')) c = null;
+      if (!c || !c.bg) return;
+      var s = document.documentElement.style;
+      s.setProperty('--bg', c.bg); s.setProperty('--fg', c.fg);
+      s.setProperty('--panel', c.panel); s.setProperty('--border', c.border);
+      if (c.red) s.setProperty('--red', c.red);
+      if (t.font && /^[\w '-]{1,60}$/.test(t.font)) {
+        var fm = {mono: "'Fira Code', monospace", sans: "'Inter', system-ui, sans-serif", serif: "Georgia, serif"};
+        s.setProperty('--font-family', fm[t.font] || ("'" + t.font + "', system-ui, sans-serif"));
+      }
+      var m = document.querySelector('meta[name="theme-color"]');
+      if (m) m.setAttribute('content', c.bg);
+    } catch (e) { /* no saved theme: the defaults in fast.css */ }
+  })();
+  </script>
+  <link rel="stylesheet" href="/static/css/fast.css">
+  <script type="module" src="/static/js/fast/app.js"></script>
+</head>
+<body>
+  <div id="app" class="booting">
+    <aside id="side" aria-label="Chats">
+      <div class="side-top">
+        <button type="button" class="icon-btn" id="side-toggle" title="Collapse menu" aria-label="Collapse menu">
+          <svg viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h16"/></svg>
+        </button>
+        <a class="brand" href="/fast" title="Odysseus">
+          <svg viewBox="0 0 32 32" class="boat"><path d="M16 4L16 22L6 22Z" fill="currentColor"/><path d="M16 8L16 22L24 22Z" fill="currentColor" opacity="0.6"/><path d="M4 24Q10 20 16 24Q22 28 28 24" stroke="currentColor" stroke-width="2.5" fill="none" stroke-linecap="round"/></svg>
+          <span>Odysseus</span>
+        </a>
+      </div>
+      <button type="button" id="new-chat" title="New chat (Ctrl+Shift+O)">
+        <svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg><span>New chat</span>
+      </button>
+      <label class="search"><svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
+        <input id="search" type="search" placeholder="Search chats" autocomplete="off" aria-label="Search chats"></label>
+      <div class="side-scroll">
+        <div class="grp" id="mods-grp" hidden>
+          <button type="button" class="grp-title" id="mods-title" aria-expanded="true">Mods</button>
+          <div id="mods"></div>
+        </div>
+        <div class="grp">
+          <div class="grp-title static">Recent</div>
+          <div id="chats" role="list"><div class="muted pad">Loading chats</div></div>
+        </div>
+      </div>
+      <div class="side-foot">
+        <span class="avatar" id="avatar" aria-hidden="true"></span>
+        <span class="user" id="user"></span>
+        <a id="full-link" href="/" title="Open the full Odysseus app">Open full Odysseus</a>
+      </div>
+    </aside>
+    <div id="scrim" hidden></div>
+    <main id="main">
+      <header id="top">
+        <button type="button" class="icon-btn" id="menu-btn" title="Menu" aria-label="Open menu">
+          <svg viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h16"/></svg>
+        </button>
+        <div id="title"></div>
+        <a class="pill" id="full-link-top" href="/" title="Open this chat in the full Odysseus app">Full app</a>
+      </header>
+      <div id="scroll">
+        <div id="welcome">
+          <h1><span class="grad" id="hello">Hello</span></h1>
+          <p class="muted">What should we work on?</p>
+        </div>
+        <div id="msgs" aria-live="polite"></div>
+      </div>
+      <form id="composer" autocomplete="off">
+        <div class="box">
+          <textarea id="input" rows="1" placeholder="Ask Odysseus" aria-label="Message"></textarea>
+          <div class="row">
+            <button type="button" class="chip" id="model-btn" aria-haspopup="listbox" title="Model">
+              <span id="model-label">Auto</span><svg viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></svg>
+            </button>
+            <button type="button" class="chip" id="tools-btn" aria-pressed="true" title="Tools: the agent may run tools (search, shell, mods)">Tools</button>
+            <span class="grow"></span>
+            <button type="submit" class="send" id="send" title="Send (Enter)" aria-label="Send">
+              <svg class="i-send" viewBox="0 0 24 24"><path d="M5 12h14M13 6l6 6-6 6"/></svg>
+              <svg class="i-stop" viewBox="0 0 24 24"><rect x="7" y="7" width="10" height="10" rx="1.5"/></svg>
+            </button>
+          </div>
+        </div>
+        <div id="model-menu" role="listbox" hidden></div>
+      </form>
+      <div id="toast" role="status" hidden></div>
+    </main>
+  </div>
+</body>
+</html>
