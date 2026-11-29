@@ -1019,6 +1019,21 @@ async def serve_thread_pane(request: Request):
 async def serve_chat_pane(request: Request):
     return await serve_index(request)
 
+# The fast chat page (static/fast.html, static/js/fast/): a light,
+# Gemini-style chat with the mods beside it, on the same origin, session
+# cookie and APIs as the full app. The auth middleware already sends a signed-
+# out visitor to /login. Its local scripts are versioned like index.html's
+# (cache-first via ?v=<hash>), and mod stylesheets are linked the same way.
+@app.get("/fast")
+async def serve_fast(request: Request):
+    from core.asset_versions import stamp_html
+    from src.mods import style as mod_style
+    with open(abs_join(BASE_DIR, "static/fast.html"), "r", encoding="utf-8") as f:
+        html = f.read()
+    nonce = getattr(request.state, "csp_nonce", "")
+    html = stamp_html(html.replace("{{CSP_NONCE}}", nonce), abs_join(BASE_DIR, "static"), nonce)
+    return HTMLResponse(mod_style.with_links(html, request))
+
 @app.get("/notes")
 async def serve_notes(request: Request):
     return await serve_index(request)
