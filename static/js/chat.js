@@ -1822,8 +1822,39 @@ import './chatThreads.js';
         return (text || '').slice(last.index + last[0].length).trimStart();
       }
 
-      // Direct render helper for streaming text
+      // One render per frame. Tokens can arrive many times a frame, and each
+      // render re-reads the whole reply, so the hot token paths only mark what
+      // needs drawing (_onStreamFrame) and the next animation frame draws the
+      // latest text once. Any direct _renderStream() call, and every
+      // round/stream end (done, stop, error, tool round), flushes what is
+      // pending first, so the final DOM always has all of the text.
+      const _streamFrameJobs = new Map();   // key -> fn, run once on the next frame
+      let _streamFrameId = 0;
+      const _flushStreamFrame = () => {
+        if (_streamFrameId) { cancelAnimationFrame(_streamFrameId); _streamFrameId = 0; }
+        if (!_streamFrameJobs.size) return;
+        const jobs = [..._streamFrameJobs.values()];
+        _streamFrameJobs.clear();
+        for (const job of jobs) {
+          try { job(); } catch (e) { console.warn('stream frame render failed', e); }
+        }
+      };
+      const _onStreamFrame = (key, fn) => {
+        _streamFrameJobs.set(key, fn);
+        if (!_streamFrameId) _streamFrameId = requestAnimationFrame(() => { _streamFrameId = 0; _flushStreamFrame(); });
+      };
+      // The token path's render: coalesced to the next frame.
+      const _renderStreamSoon = () => _onStreamFrame('reply', () => { if (roundHolder) _renderStreamNow(); });
+      // A direct render: drop the queued reply render (this one draws the same
+      // latest text), flush anything else queued, then draw now.
       _renderStream = () => {
+        _streamFrameJobs.delete('reply');
+        _flushStreamFrame();
+        _renderStreamNow();
+      };
+
+      // Direct render helper for streaming text
+      const _renderStreamNow = () => {
         let dt = stripToolBlocks(roundText);
         const bodyEl = roundHolder.querySelector('.body');
         const contentEl = _ensureStreamLayout(bodyEl);
@@ -2247,7 +2278,9 @@ import './chatThreads.js';
                     _liveThinkSpinnerSlot.appendChild(_wp.element);
                   }
                 } else if (hasUnclosedThink && isThinking) {
-                  if (_liveThinkInner) {
+                  // Drawn on the next frame with the latest text (see _onStreamFrame).
+                  if (_liveThinkInner) _onStreamFrame('think', () => {
+                    if (!_liveThinkInner || !_liveThinkInner.isConnected) return;
                     // Extract raw thinking text (strip known thinking wrappers and prefixes)
                     var thinkText = roundText
                       .replace(/<\/?(?:think(?:ing)?|thought)(?:\s+[^>]*)?>/gi, '')
@@ -2259,11 +2292,13 @@ import './chatThreads.js';
                     // Keep thinking box scrolled to bottom
                     var thinkBox = _liveThinkInner.closest('.thinking-content');
                     if (thinkBox) thinkBox.scrollTop = thinkBox.scrollHeight;
-                  }
-                  uiModule.scrollHistory();
+                    uiModule.scrollHistory();
+                  });
                   continue;
                 } else if (!hasUnclosedThink && isThinking) {
                   isThinking = false;
+                  // Draw the queued thinking text first: its length decides below.
+                  _flushStreamFrame();
                   var _thinkTextLen = _liveThinkInner ? _liveThinkInner.textContent.trim().length : 0;
 
                   // If thinking was trivially short (< 20 chars), remove the section entirely
@@ -2330,9 +2365,9 @@ import './chatThreads.js';
                   // Render any reply text that arrived with the closing </think> token
                   _renderStream();
                 } else {
-                  // Normal streaming
+                  // Normal streaming: coalesced to one render per frame
                   if (spinner && spinner.element) spinner.destroy();
-                  _renderStream();
+                  _renderStreamSoon();
                   _scheduleThinkingSpinner();
                   // Feed streaming TTS with accumulated text
                   if (streamingTTS) window.aiTTSManager.streamingUpdate(roundText);
@@ -3179,7 +3214,9 @@ import './chatThreads.js';
                 const why = json.student_failure ? ` &mdash; <span style="opacity:0.7">${esc(json.student_failure)}</span>` : '';
                 banner.innerHTML = `<strong>Teacher takeover:</strong> escalating to <code>${esc(teacherName)}</code>${why}`;
                 chatBox.appendChild(banner);
-                // Reset round bubble state so the teacher's first text starts a new bubble
+                // Reset round bubble state so the teacher's first text starts a new bubble.
+                // Draw the student's queued text into its own bubble first.
+                if (roundHolder) _renderStream();
                 roundHolder = null;
                 roundText = '';
                 roundFinalized = false;
