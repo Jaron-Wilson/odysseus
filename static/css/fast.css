@@ -153,6 +153,43 @@ details.tool.fail .tool-st { background: #e06c75; }
   background: color-mix(in srgb, var(--bg) 70%, #000); border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; }
 .tool-body .lbl { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: .05em; margin-top: 6px; }
 
+/* Approve / Deny cards (cards.js): a held tool call or a plan, and ask_user's options */
+.fcard { border: 1px solid color-mix(in srgb, var(--accent) 35%, var(--border)); border-radius: 14px; margin: 0 0 12px; padding: 10px 14px 12px;
+  background: color-mix(in srgb, var(--accent) 5%, var(--panel)); font-size: 14px; }
+.fcard[data-status]:not([data-status="pending"]):not([data-status="running"]) { border-color: var(--border); background: color-mix(in srgb, var(--panel) 60%, transparent); }
+.fc-head { display: flex; align-items: center; gap: 8px; }
+.fc-kicker { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: .05em; flex: 1; }
+.fc-badge { font-size: 12px; padding: 2px 9px; border-radius: 999px; border: 1px solid var(--border); color: var(--muted); white-space: nowrap; }
+.fc-badge.fc-pending, .fc-badge.fc-running { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 45%, transparent); }
+.fc-badge.fc-approved, .fc-badge.fc-queued { color: #7a9a6a; border-color: color-mix(in srgb, #7a9a6a 45%, transparent); }
+.fc-badge.fc-denied { color: #e06c75; border-color: color-mix(in srgb, #e06c75 45%, transparent); }
+.fc-title { font-weight: 600; margin: 4px 0 6px; overflow-wrap: anywhere; }
+.fc-line, .fc-hint { color: var(--muted); font-size: 13px; margin: 4px 0; overflow-wrap: anywhere; }
+.fc-dl { display: grid; grid-template-columns: max-content 1fr; gap: 2px 12px; margin: 6px 0; font-size: 13px; }
+.fc-dl dt { color: var(--muted); } .fc-dl dd { margin: 0; overflow-wrap: anywhere; }
+.fc-lbl { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: .05em; margin-top: 8px; }
+.fc-pre { margin: 4px 0; max-height: 280px; overflow: auto; font: 12px/1.5 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere;
+  background: color-mix(in srgb, var(--bg) 70%, #000); border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; }
+.fc-plan { max-height: 420px; overflow: auto; border: 1px solid var(--border); border-radius: 10px; padding: 8px 12px; margin: 6px 0; background: var(--bg); }
+.fc-note { margin: 6px 0; font-size: 13px; }
+.fc-row { display: flex; align-items: center; gap: 8px; margin-top: 8px; flex-wrap: wrap; }
+.fc-btn { padding: 6px 16px; border-radius: 999px; border: 1px solid var(--border); font-size: 14px; color: var(--fg); }
+.fc-btn:hover { background: var(--hover); }
+.fc-btn.primary { background: var(--accent); color: var(--bg); border-color: transparent; font-weight: 600; }
+.fc-btn.primary:hover { filter: brightness(1.08); }
+.fc-btn.danger { color: #e06c75; border-color: color-mix(in srgb, #e06c75 45%, transparent); }
+.fc-btn:disabled { opacity: .5; cursor: default; }
+.fc-st { font-size: 13px; color: var(--muted); }
+.fc-why { width: 100%; box-sizing: border-box; margin-top: 8px; resize: vertical; background: var(--bg); color: var(--fg); border: 1px solid var(--border);
+  border-radius: 10px; padding: 7px 10px; font: inherit; font-size: 14px; outline: 0; }
+.cards-tail { margin-left: 40px; }
+.msg.note { color: var(--muted); font-size: 13px; text-align: center; margin: 4px 0 14px; overflow-wrap: anywhere; }
+.fask { display: flex; flex-wrap: wrap; gap: 8px; margin: 4px 0 12px; }
+.fask-o { display: flex; flex-direction: column; align-items: flex-start; text-align: left; padding: 7px 14px; border-radius: 14px;
+  border: 1px solid color-mix(in srgb, var(--accent) 40%, var(--border)); font-size: 14px; color: var(--fg); }
+.fask-o:hover { background: var(--hover); }
+.fask-o small { color: var(--muted); font-size: 12px; }
+
 /* ── Composer ── */
 #composer { padding: 0 16px calc(12px + env(safe-area-inset-bottom)); position: relative; }
 #composer .box { max-width: var(--col); margin: 0 auto; background: var(--panel); border: 1px solid var(--border); border-radius: 28px;
@@ -232,6 +269,7 @@ iframe.mod-frame { flex: 1; width: 100%; border: 0; background: var(--bg); borde
   .bg-panel-backdrop, html.side-collapsed .bg-panel-backdrop { left: 0; }
   .mod-panel-menu { display: inline-grid; }
   #msgs { padding: 8px 14px 20px; }
+  .cards-tail { margin-left: 0; }
   .msg.ai { gap: 10px; } .msg.ai .av { display: none; }
   .msg.user .bubble { max-width: 92%; }
   #composer { padding: 0 8px calc(8px + env(safe-area-inset-bottom)); }
