@@ -84,6 +84,7 @@ export async function loadSkills(cascade = false) {
   if (cascade && loaded && !_loadPromise && _playSkillsCascade()) {
     _cascadeNext = false;
     updateCount();
+    _reattachAudit();
     return;
   }
   if (_loadPromise) return _loadPromise;
@@ -101,12 +102,9 @@ export async function loadSkills(cascade = false) {
       _focusSkillRow(_pendingFocusSkill);
       _pendingFocusSkill = null;
     }
-    // If a background audit is running, re-show its progress panel.
-    if (!_auditPoll) {
-      _fetchAuditStatus().then(st => {
-        if (st.status === 'running') _auditAllSkills();
-      }).catch(() => {});
-    }
+    // If a background audit is running, re-show its progress panel. Only
+    // once the tab is opened: the boot load is just for the badge count.
+    if (cascade) _reattachAudit();
   } catch (e) {
     console.error('Failed to load skills:', e);
   } finally {
@@ -114,6 +112,15 @@ export async function loadSkills(cascade = false) {
   }
   })();
   return _loadPromise;
+}
+
+// The audit progress panel lives in the Skills tab, so its status is first
+// asked for when the tab is opened, then on each later open while idle.
+function _reattachAudit() {
+  if (_auditPoll) return;
+  _fetchAuditStatus().then(st => {
+    if (st.status === 'running' && !_auditPoll) _auditAllSkills();
+  }).catch(() => {});
 }
 
 function _focusSkillRow(name) {

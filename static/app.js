@@ -2,6 +2,7 @@
 // Odysseus UI — Main Application Orchestrator
 // ES6 module — entry point, no exports (wires all modules together)
 // ============================================
+import './js/sharedGet.js';  // first: shares duplicate boot GETs
 import Storage from './js/storage.js';
 import { whenIdle } from './js/lazyModule.js';
 import { documentModule, compareModule, groupModule, researchPanelModule, searchChatModule, cookbookModule, calendarModule, tasksModule, notesModule, settingsModule, prefetchPanels } from './js/lazyModules.js';
@@ -27,7 +28,7 @@ import './js/tileManager.js';
 import themeModule from './js/theme.js';
 // Interface design (Studio / Classic); sets html.ui-studio and its controls.
 import './js/uiDesign.js';
-import './js/workspace/shell.js';
+import { reopenShown as reopenWorkspaceTabs } from './js/workspace/shell.js';
 // "Go to..." for Settings: the header box, composer chip and setting links.
 import './js/settingsNav.js';
 import './js/toolGroups.js';
@@ -72,33 +73,10 @@ window.cookbookModule = cookbookModule;
 // Redirect to login on 401 from any fetch
 const _origFetch = window.fetch;
 
-// Many modules ask for the same small settings/state endpoints while the page
-// boots (auth settings 4x, notes 3x, version 3x ...). Identical plain GETs to
-// this allowlist share one request for a moment; any write drops the cache so
-// nothing read after a change is stale. Everything else goes straight through.
-const _SHARED_GET = /^\/api\/(version|auth\/(settings|status|features)|default-chat|notes|email\/(list|urgency-state|accounts)|claude_code\/(jobs|pending)|calendar\/(events|calendars|sync)|setup\/status|cookbook\/(state|tasks\/status)|prefs(\/[\w-]+)?|memory|stt\/stats|tts\/stats|skills|presets|models|research\/(active|library)|auto_mode|fonts\/custom)$/;
-const _SHARED_TTL_MS = 1500;
-const _sharedGets = new Map();  // url -> { at, promise }
-function _sharedKey(args) {
-  const [input, init] = args;
-  if (typeof input !== 'string') return null;
-  if (init && (init.method && init.method.toUpperCase() !== 'GET' || init.body || init.signal || init.cache || init.headers)) return null;
-  const path = input.split('?')[0].replace(window.location.origin, '');
-  return _SHARED_GET.test(path) ? input : null;
-}
-function _rawFetch(...args) {
-  const init = args[1];
-  const method = String((init && init.method) || (args[0] && args[0].method) || 'GET').toUpperCase();
-  if (method !== 'GET' && method !== 'HEAD') _sharedGets.clear();
-  const key = _sharedKey(args);
-  if (!key) return _origFetch.apply(this, args);
-  const hit = _sharedGets.get(key);
-  if (hit && Date.now() - hit.at < _SHARED_TTL_MS) return hit.promise.then(r => r.clone());
-  const promise = _origFetch.apply(this, args);
-  _sharedGets.set(key, { at: Date.now(), promise });
-  promise.then((r) => { if (!r.ok) _sharedGets.delete(key); }, () => _sharedGets.delete(key));
-  return promise.then(r => r.clone());
-}
+// Identical boot GETs share one request (js/sharedGet.js, the first module the
+// page runs, so it already sits under window.fetch here); this layer only adds
+// the 401 redirect on top.
+const _rawFetch = _origFetch;
 window.fetch = async function(...args) {
   const res = await _rawFetch.apply(this, args);
   if (res.status === 401 && !String(args[0]).includes('/api/auth/')) {
@@ -4020,6 +3998,8 @@ function startOdysseusApp() {
       .finally(() => {
         const loader = document.getElementById('app-loader');
         if (loader) { loader.style.opacity = '0'; setTimeout(() => loader.remove(), 300); }
+        // Workspace: a tool tab restored in front after a reload opens its tool now.
+        try { reopenWorkspaceTabs(); } catch (e) { console.warn('workspace reopen failed:', e); }
         // Fire any URL route opener now that sessions + module wiring are
         // ready. Deferred from up top of init for exactly this reason.
         if (window._odysseusRouteOpener) {

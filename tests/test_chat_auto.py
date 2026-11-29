@@ -60,7 +60,7 @@ async def fake_complete(model_id, messages, owner, max_tokens):
 def world(tmp_path, monkeypatch):
     import src.constants as const
     monkeypatch.setattr(const, "DATA_DIR", str(tmp_path))
-    R._sticky.clear(); R._inflight.clear(); R._vision.clear(); R._online.clear(); R._example_vecs.clear()
+    R._sticky.clear(); R._inflight.clear(); R._vision.clear(); R._online.clear(); R._example_vecs.clear(); R._query_vecs.clear()
     monkeypatch.setattr(R, "_embed", fake_embed)
     monkeypatch.setattr(R, "_reachable", lambda url: "offline" not in url)
     monkeypatch.setitem(R.DEFAULTS, "unavailable", {})     # the lab's hours would make these depend on the clock

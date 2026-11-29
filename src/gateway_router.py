@@ -60,6 +60,7 @@ import re
 import socket
 import threading
 import time
+from collections import OrderedDict
 from typing import Awaitable, Callable, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
 
@@ -185,6 +186,11 @@ _inflight: Dict[str, int] = {}           # endpoint slug -> gateway requests in 
 _vision: Dict[str, bool] = {}            # model id -> reads images
 _online: Dict[str, Tuple[float, bool]] = {}
 _example_vecs: Dict[str, List[List[float]]] = {}
+# The embedding of a message, by the embedding settings and the text: short replies ("ok", "continue", "do it")
+# come up again and again across chats, and each embedding is a call to the embedding server (about 0.4 s
+# measured 2026-11-29). Only for the real embedder (a test passing its own ``embed`` is never served from it).
+_query_vecs: "OrderedDict[str, List[float]]" = OrderedDict()
+QUERY_VEC_CACHE_MAX = 512
 STICKY_MAX = 2000
 STICKY_TTL_S = 12 * 3600
 ONLINE_TTL_S = 20
@@ -583,6 +589,7 @@ _NAMES_A_FILE = re.compile(r"(?:^|[\s`'\"(])(?:~?/?[\w.-]+/[\w./-]+|[\w-]+\.[A-Z
 async def classify(cfg: Dict, owner: Optional[str], text: str, complete: Complete,
                    embed=None) -> Tuple[str, str, Optional[float]]:
     """("chat" | "easy" | "hard", how it was decided, the hard-minus-easy margin)."""
+    cacheable = embed is None
     embed = embed or (lambda texts: _embed(cfg, owner, texts))
     ex = cfg.get("examples") or DEFAULTS["examples"]
     chat_ex = list(ex.get("chat") or [])
@@ -596,7 +603,18 @@ async def classify(cfg: Dict, owner: Optional[str], text: str, complete: Complet
             _example_vecs.clear()
             _example_vecs[key] = vecs
         vecs = _example_vecs[key]
-        q = (await embed([text[:2000]]))[0]
+        qkey = hashlib.sha256((key + "\0" + str(cfg.get("embed_via")) + "\0" + text[:2000]).encode()).hexdigest()
+        with _lock:
+            q = _query_vecs.get(qkey) if cacheable else None
+            if q is not None:
+                _query_vecs.move_to_end(qkey)
+        if q is None:
+            q = (await embed([text[:2000]]))[0]
+            if cacheable:
+                with _lock:
+                    _query_vecs[qkey] = q
+                    while len(_query_vecs) > QUERY_VEC_CACHE_MAX:
+                        _query_vecs.popitem(last=False)
     except Exception as e:
         return "hard", f"embeddings unavailable ({type(e).__name__}), so the strong model", None
     nc, ne = len(chat_ex), len(ex["easy"])

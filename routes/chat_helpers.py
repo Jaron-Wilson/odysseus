@@ -1,6 +1,7 @@
 """Shared helpers for chat routes — context building, post-response tasks, auth resolution."""
 
 import asyncio
+import inspect
 import json
 import logging
 import os
@@ -500,6 +501,24 @@ def _normalize_model_id_from_cache(sess) -> Optional[str]:
     return None
 
 
+async def _build_preface_off_loop(chat_processor, kwargs: dict):
+    """(preface, rag_sources, web_sources, used_memories), built without blocking the event loop.
+
+    Memory and document search embed the message and ask Chroma, web search
+    and URL fetches go to the network: about 1 s per turn that used to stall
+    every other request (other chats' streams, page loads) while it ran on the
+    loop. The real ChatProcessor runs its lookups in threads, side by side;
+    anything else with only the synchronous method runs it in one thread."""
+    abuild = getattr(chat_processor, "abuild_context_preface", None)
+    if abuild is not None and inspect.iscoroutinefunction(abuild):
+        return await abuild(**kwargs)
+
+    def _sync():
+        preface, rag_sources, web_sources = chat_processor.build_context_preface(**kwargs)
+        return preface, rag_sources, web_sources, list(getattr(chat_processor, "_last_used_memories", []) or [])
+    return await asyncio.to_thread(_sync)
+
+
 async def build_chat_context(
     sess,
     request,
@@ -592,10 +611,8 @@ async def build_chat_context(
     )
     if use_rag is not None:
         _preface_kwargs["use_rag"] = use_rag_val
-    preface, rag_sources, web_sources = chat_processor.build_context_preface(**_preface_kwargs)
-
-    # Capture used memories immediately
-    used_memories = getattr(chat_processor, '_last_used_memories', [])
+    preface, rag_sources, web_sources, used_memories = await _build_preface_off_loop(
+        chat_processor, _preface_kwargs)
 
     # Inject pre-fetched search context (compare mode)
     if search_context and allow_tool_preprocessing:
