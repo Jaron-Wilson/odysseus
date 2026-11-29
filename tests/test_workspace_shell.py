@@ -317,6 +317,52 @@ def test_tabs_survive_a_reload_and_a_tool_tab_reopens_its_tool(page):
     assert page.get_attribute("#calendar-modal", "data-ws-pane") == "left"
 
 
+def test_a_tool_tab_in_front_at_reload_opens_its_tool_once_the_app_is_ready(page):
+    # Reported 2026-11-29: reload with Settings (or a mod tab) in front and the
+    # page was blank until a tab was clicked. The tab came back from
+    # localStorage but nothing reopened its tool; app.js now calls
+    # reopenShown() once the sessions have loaded.
+    page.boot()
+    _click(page, "#session-list [data-session-id=s2]")
+    _click(page, "#tool-calendar-btn")
+    page.boot()
+    assert _tabs(page) == ["home", "chat:s2", "*tool:calendar"]
+    assert "hidden" in page.get_attribute("#calendar-modal", "class")     # not open yet: the bug
+    page.evaluate("__ws.reopenShown()")
+    _settle(page)
+    cls = page.get_attribute("#calendar-modal", "class")
+    assert "hidden" not in cls and "ws-away" not in cls
+    assert page.get_attribute("#calendar-modal", "data-ws-pane") == "left"
+    assert _tabs(page) == ["home", "chat:s2", "*tool:calendar"]
+    # Only the shown tool opens; calling it again does not toggle it shut.
+    page.evaluate("__ws.reopenShown()")
+    _settle(page)
+    assert "hidden" not in page.get_attribute("#calendar-modal", "class")
+    assert page.evaluate("calls.filter(c => c[0] === 'calendar-toggle').length") == 1   # this page load: once
+
+
+def test_a_saved_tool_tab_that_cannot_come_back_leaves_home_in_front(page):
+    page.boot()
+    page.evaluate("""() => localStorage.setItem('odysseus-ws-tabs-v1', JSON.stringify({
+      tabs: [{id: 'tool:no-such-tool', kind: 'tool', key: 'no-such-tool'}],
+      left: 'tool:no-such-tool', right: null, focus: 'left', ratio: 0.5}))""")
+    page.boot()
+    assert _tabs(page) == ["*home"]
+    assert page.evaluate("!document.getElementById('ws-home').hidden")
+
+    # A built-in tool whose button is missing (turned off, admin only) closes
+    # its tab on reopen and the pane falls back to a tab that can show.
+    page.evaluate("""() => localStorage.setItem('odysseus-ws-tabs-v1', JSON.stringify({
+      tabs: [{id: 'chat:s1', kind: 'chat', sid: 's1'}, {id: 'tool:settings', kind: 'tool', key: 'settings'}],
+      left: 'tool:settings', right: null, focus: 'left', ratio: 0.5}))""")
+    page.boot()
+    page.evaluate("__ws.reopenShown()")
+    _settle(page)
+    tabs = _tabs(page)
+    assert "tool:settings" not in tabs and "*tool:settings" not in tabs
+    assert any(t.startswith("*") for t in tabs)
+
+
 def test_switching_to_another_design_takes_the_shell_away(page):
     page.boot()
     _click(page, "#tool-calendar-btn")

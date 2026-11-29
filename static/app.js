@@ -27,7 +27,7 @@ import './js/tileManager.js';
 import themeModule from './js/theme.js';
 // Interface design (Studio / Classic); sets html.ui-studio and its controls.
 import './js/uiDesign.js';
-import './js/workspace/shell.js';
+import { reopenShown as reopenWorkspaceTabs } from './js/workspace/shell.js';
 // "Go to..." for Settings: the header box, composer chip and setting links.
 import './js/settingsNav.js';
 import './js/toolGroups.js';
@@ -4020,6 +4020,8 @@ function startOdysseusApp() {
       .finally(() => {
         const loader = document.getElementById('app-loader');
         if (loader) { loader.style.opacity = '0'; setTimeout(() => loader.remove(), 300); }
+        // Workspace: a tool tab restored in front after a reload opens its tool now.
+        try { reopenWorkspaceTabs(); } catch (e) { console.warn('workspace reopen failed:', e); }
         // Fire any URL route opener now that sessions + module wiring are
         // ready. Deferred from up top of init for exactly this reason.
         if (window._odysseusRouteOpener) {

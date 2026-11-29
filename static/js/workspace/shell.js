@@ -179,10 +179,19 @@ function _load() {
     }
     S.tabs = [{ id: 'home', kind: 'home' }, ...tabs];
     const ok = (id) => S.tabs.some(t => t.id === id);
+    // A tool tab in front that can't come back (its tool is gone; a mod tab
+    // waits for the mod list in reopenShown) leaves Home in front, not a
+    // blank page.
+    const restorable = (id) => {
+      const t = S.tabs.find(x => x.id === id);
+      if (!t) return false;
+      if (t.kind !== 'tool') return true;
+      return String(t.key || '').startsWith('mod:') || !!TOOL_BY_KEY[t.key];
+    };
     const left = ids.get(v.left) || v.left;
     const right = ids.get(v.right) || v.right;
-    S.left = ok(left) ? left : 'home';
-    S.right = ok(right) && right !== S.left ? right : null;
+    S.left = restorable(left) ? left : 'home';
+    S.right = restorable(right) && right !== S.left ? right : null;
     S.focus = v.focus === 'right' && S.right ? 'right' : 'left';
     S.ratio = Math.min(0.75, Math.max(0.25, +v.ratio || 0.5));
   } catch {}
@@ -254,9 +263,14 @@ function show(id, pane) {
   apply();
 }
 
-// Most recently used tab not in `exclude`, else Home.
+// Most recently used tab not in `exclude`, else Home. A tool tab restored
+// after a reload whose tool isn't open yet would come up blank, so it's skipped.
 function _fallback(exclude, { noChat = false } = {}) {
-  return _mru.find(x => !exclude.includes(x) && tab(x) && !(noChat && tab(x).kind === 'chat')) || 'home';
+  return _mru.find(x => {
+    const t = tab(x);
+    if (exclude.includes(x) || !t || (noChat && t.kind === 'chat')) return false;
+    return t.kind !== 'tool' || _els.has(x);
+  }) || 'home';
 }
 
 function addTab(t, { after = activeId(), front = true } = {}) {
@@ -1051,6 +1065,21 @@ export function activate(id) {
   show(id);
 }
 
+// After a reload the tabs come back from localStorage, but a tool tab that was
+// in front has no window yet: nothing would open it until it was clicked, so
+// the page stayed blank (reported 2026-11-29). Called once the app is wired
+// (app.js, after the sessions load): each shown tool tab without its window
+// reopens its tool, or closes if it can't (then its pane falls back).
+export function reopenShown() {
+  if (!_mounted) return;
+  const focus = S.focus;
+  for (const id of shown()) {
+    const t = tab(id);
+    if (t && t.kind === 'tool' && !_els.has(id)) activate(id);
+  }
+  if (S.right && S.focus !== focus) { S.focus = focus; apply(); }
+}
+
 // A sidebar or rail button for a tool that already has a tab brings that tab
 // to the front instead of toggling the tool shut.
 function _interceptToolButtons(e) {
@@ -1304,4 +1333,4 @@ if (document.readyState === 'loading') document.addEventListener('DOMContentLoad
 else sync();
 window.addEventListener('odysseus:ui-design', sync);
 
-export default { activate, openTool, newChat };
+export default { activate, openTool, newChat, reopenShown };
