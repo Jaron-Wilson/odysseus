@@ -45,7 +45,7 @@ class Models:
 def clean(tmp_path, monkeypatch):
     import src.constants as const
     monkeypatch.setattr(const, "DATA_DIR", str(tmp_path))
-    R._sticky.clear(); R._inflight.clear(); R._vision.clear(); R._online.clear(); R._example_vecs.clear()
+    R._sticky.clear(); R._inflight.clear(); R._vision.clear(); R._online.clear(); R._example_vecs.clear(); R._query_vecs.clear()
     monkeypatch.setattr(R, "_reachable", lambda url: "offline" not in url)
     monkeypatch.setitem(R.DEFAULTS, "unavailable", {})     # the lab's Monday mornings: tested on their own
     yield tmp_path
@@ -504,3 +504,29 @@ def test_a_call_turn_never_uses_the_strong_model_but_the_chat_keeps_its_label():
     (out, d), _ = run({**chat({"role": "user", "content": "anything"}, system="hardcall"), "model": "auto:hard"},
                       cap_easy=True)
     assert d["route"] == "hard"
+
+
+def test_a_message_seen_before_is_not_embedded_again(monkeypatch):
+    # 2026-11-29: each new chat message cost an embedding call (about 0.4 s) before the model was asked. Short
+    # replies come up again and again across chats; their embedding is kept (only for the real embedder).
+    asked = []
+
+    async def counting_embed(cfg, owner, texts):
+        asked.append(list(texts))
+        return await fake_embed(texts)
+    monkeypatch.setattr(R, "_embed", counting_embed)
+    cfg = R.config()
+    first = asyncio.run(R.classify(cfg, "jaron", "easy: rename this", Models()))
+    n = len(asked)
+    second = asyncio.run(R.classify(cfg, "jaron", "easy: rename this", Models()))
+    assert second == first and len(asked) == n               # no embedding call the second time
+    asyncio.run(R.classify(cfg, "jaron", "hard: something new", Models()))
+    assert len(asked) == n + 1
+    # A caller's own embedder is always asked.
+    own = []
+
+    async def own_embed(texts):
+        own.append(texts)
+        return await fake_embed(texts)
+    asyncio.run(R.classify(cfg, "jaron", "easy: rename this", Models(), embed=own_embed))
+    assert own == [["easy: rename this"]]

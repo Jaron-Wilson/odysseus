@@ -1,4 +1,5 @@
 # src/chat_processor.py
+import asyncio
 import logging
 import math
 import re
@@ -189,145 +190,209 @@ class ChatProcessor:
         which keeps the static system prefix byte-identical across turns of
         the same session and lets the backend reuse its cached prefix.
         """
-        preface = []
-        rag_sources = []
+        head, blocks = self._preface_plan(
+            message, use_web=use_web, use_rag=use_rag, use_memory=use_memory, time_filter=time_filter,
+            preset_system_prompt=preset_system_prompt, owner=owner, agent_mode=agent_mode,
+            incognito=incognito, use_skills=use_skills,
+        )
+        results = {name: fn() for name, fn in blocks}
+        preface, rag_sources, web_sources, used = self._assemble_preface(head, results)
+        self._last_used_memories = used
+        return preface, rag_sources, web_sources
 
-        # Add preset system prompt if specified
+    async def abuild_context_preface(self, **kwargs) -> Tuple[List[Dict[str, str]], List[Dict[str, Any]],
+                                                            List[Dict[str, str]], List[Dict[str, Any]]]:
+        """``build_context_preface`` for the event loop: (preface, rag_sources, web_sources, used_memories).
+
+        The lookups block (memory and document search embed the message and ask
+        Chroma, web search and page fetches go out to the network), so each runs
+        in a worker thread and the independent ones run at the same time; the
+        preface comes out in the same order as the synchronous build. The used
+        memories are returned instead of read back from ``_last_used_memories``,
+        which two chats building at once would overwrite.
+        """
+        kwargs.pop("character_name", None)
+        kwargs.pop("session", None)
+        message = kwargs.pop("message")
+        head, blocks = self._preface_plan(message, **kwargs)
+        outs = await asyncio.gather(*(asyncio.to_thread(fn) for _name, fn in blocks))
+        results = {name: out for (name, _fn), out in zip(blocks, outs)}
+        preface, rag_sources, web_sources, used = self._assemble_preface(head, results)
+        self._last_used_memories = used
+        return preface, rag_sources, web_sources, used
+
+    # ── the preface, block by block ──
+
+    def _preface_plan(self, message: str, *, use_web: bool = False, use_rag: bool = True, use_memory: bool = True,
+                      time_filter: Optional[str] = None, preset_system_prompt: Optional[str] = None,
+                      owner: Optional[str] = None, agent_mode: bool = False, incognito: bool = False,
+                      use_skills: bool = True):
+        """(the fixed head of the preface, [(block name, a no-argument function)]) for one turn. The blocks do not
+        depend on one another; ``_assemble_preface`` puts their output in order."""
+        head = []
         if preset_system_prompt:
-            preface.append({
-                "role": "system",
-                "content": preset_system_prompt
-            })
-        preface.append({
-            "role": "system",
-            "content": UNTRUSTED_CONTEXT_POLICY,
-        })
-
-        # Memory: pinned (always included) + extended (RAG-retrieved when relevant)
-        self._last_used_memories = []  # track what was injected
+            head.append({"role": "system", "content": preset_system_prompt})
+        head.append({"role": "system", "content": UNTRUSTED_CONTEXT_POLICY})
+        blocks = []
         if use_memory:
-            mem_entries = self.memory_manager.load(owner=owner)
+            blocks.append(("memory", lambda: self._memory_block(message, owner)))
+        if use_rag:
+            blocks.append(("rag", lambda: self._rag_block(message, owner)))
+        if use_web:
+            blocks.append(("web", lambda: self._web_block(message, time_filter)))
+        blocks.append(("urls", lambda: self._url_block(message)))
+        if agent_mode and not incognito and use_skills and self.skills_manager:
+            blocks.append(("skills", lambda: self._skills_block(owner)))
+        return head, blocks
 
-            pinned = [m for m in mem_entries if m.get("pinned")]
-            extended = [m for m in mem_entries if not m.get("pinned")]
+    @staticmethod
+    def _assemble_preface(head, results):
+        """(preface, rag_sources, web_sources, used memories): the head, then memory, documents, web search,
+        fetched pages and the skills index, in that order."""
+        preface = list(head)
+        used: list = []
+        rag_sources: list = []
+        web_sources: list = []
+        if "memory" in results:
+            msgs, used = results["memory"]
+            preface.extend(msgs)
+        if "rag" in results:
+            msgs, rag_sources = results["rag"]
+            preface.extend(msgs)
+        if "web" in results:
+            msgs, web_sources = results["web"]
+            preface.extend(msgs)
+        preface.extend(results.get("urls") or [])
+        preface.extend(results.get("skills") or [])
+        return preface, rag_sources, web_sources, used
 
-            _used_ids: list = []
-            if pinned:
-                pinned_text = "\n- ".join([m["text"] for m in pinned])
-                preface.append(untrusted_context_message(
-                    "saved memory: pinned user facts",
-                    f"Core facts about the user:\n- {pinned_text}",
+    def _memory_block(self, message: str, owner: Optional[str]):
+        """Memory: pinned (always included) + extended (retrieved when relevant). (messages, used memories)."""
+        msgs: list = []
+        used: list = []
+        mem_entries = self.memory_manager.load(owner=owner)
+
+        pinned = [m for m in mem_entries if m.get("pinned")]
+        extended = [m for m in mem_entries if not m.get("pinned")]
+
+        _used_ids: list = []
+        if pinned:
+            pinned_text = "\n- ".join([m["text"] for m in pinned])
+            msgs.append(untrusted_context_message(
+                "saved memory: pinned user facts",
+                f"Core facts about the user:\n- {pinned_text}",
+            ))
+            for m in pinned:
+                used.append({"text": m["text"], "category": m.get("category", "fact"), "type": "pinned"})
+                if m.get("id"):
+                    _used_ids.append(m["id"])
+
+        if extended:
+            relevant = self._hybrid_retrieve(message, extended, k=3)
+            if relevant:
+                ext_text = "\n".join([f"- {m['text']}" for m in relevant])
+                msgs.append(untrusted_context_message(
+                    "saved memory: retrieved context",
+                    (
+                        "Memory context. Do not reference unless the user asks "
+                        f"about these topics.\n{ext_text}"
+                    ),
                 ))
-                for m in pinned:
-                    self._last_used_memories.append({"text": m["text"], "category": m.get("category", "fact"), "type": "pinned"})
+                for m in relevant:
+                    used.append({"text": m["text"], "category": m.get("category", "fact"), "type": "recalled"})
                     if m.get("id"):
                         _used_ids.append(m["id"])
 
-            if extended:
-                relevant = self._hybrid_retrieve(message, extended, k=3)
+        # Bump usage counters for the memories that were actually injected.
+        if _used_ids and hasattr(self.memory_manager, "increment_uses"):
+            try:
+                self.memory_manager.increment_uses(_used_ids)
+            except Exception as _e:
+                logger.warning("Failed to increment memory uses: %s", _e)
+        return msgs, used
+
+    def _rag_block(self, message: str, owner: Optional[str]):
+        """RAG: search the user's documents, inject only above the threshold. (messages, rag_sources)."""
+        msgs: list = []
+        rag_sources: list = []
+        try:
+            rag_manager = getattr(self.personal_docs_manager, 'rag_manager', None)
+            if rag_manager:
+                results = rag_manager.search(message, k=5, owner=owner)
+                # Filter by similarity threshold
+                relevant = [r for r in results if r.get("similarity", 0) >= self.RAG_SIMILARITY_THRESHOLD]
                 if relevant:
-                    ext_text = "\n".join([f"- {m['text']}" for m in relevant])
-                    preface.append(untrusted_context_message(
-                        "saved memory: retrieved context",
-                        (
-                            "Memory context. Do not reference unless the user asks "
-                            f"about these topics.\n{ext_text}"
-                        ),
-                    ))
-                    for m in relevant:
-                        self._last_used_memories.append({"text": m["text"], "category": m.get("category", "fact"), "type": "recalled"})
-                        if m.get("id"):
-                            _used_ids.append(m["id"])
+                    logger.info(f"RAG: {len(relevant)}/{len(results)} results above threshold {self.RAG_SIMILARITY_THRESHOLD}")
+                    rag_sources = [
+                        {
+                            "filename": r["metadata"].get("filename", r["metadata"].get("source", "unknown")),
+                            "snippet": r["document"][:200],
+                            "similarity": round(r.get("similarity", 0), 3)
+                        }
+                        for r in relevant
+                    ]
+                    rag_content = "Relevant documents:\n\n" + "\n\n---\n\n".join(
+                        f"[{s['filename']}]\n{r['document']}" for s, r in zip(rag_sources, relevant)
+                    )
+                    if len(rag_content) > 10000:
+                        rag_content = rag_content[:10000] + "\n[Truncated]"
+                    msgs.append(untrusted_context_message("retrieved documents", rag_content))
+        except Exception as e:
+            logger.warning(f"RAG retrieval failed: {e}")
+        return msgs, rag_sources
 
-            # Bump usage counters for the memories that were actually injected.
-            if _used_ids and hasattr(self.memory_manager, "increment_uses"):
-                try:
-                    self.memory_manager.increment_uses(_used_ids)
-                except Exception as _e:
-                    logger.warning("Failed to increment memory uses: %s", _e)
+    def _web_block(self, message: str, time_filter: Optional[str]):
+        """Web search. (messages, web_sources)."""
+        try:
+            web_context, web_sources = comprehensive_web_search(
+                message, time_filter=time_filter, return_sources=True
+            )
+            return [untrusted_context_message("web search results", web_context)], web_sources
+        except Exception as e:
+            logger.error(f"Web search failed: {e}")
+            return [{"role": "system", "content": "Web search encountered an error and could not retrieve results."}], []
 
-            # (skills index injection moved out — see below; only fires in
-            # agent mode so chat mode and incognito stay clean.)
+    def _url_block(self, message: str):
+        """Non-YouTube URLs in the message, fetched (YouTube is handled by preprocess_message).
 
-        # RAG: search if enabled and rag_manager available, inject only above threshold
-        if use_rag:
-            try:
-                rag_manager = getattr(self.personal_docs_manager, 'rag_manager', None)
-                if rag_manager:
-                    results = rag_manager.search(message, k=5, owner=owner)
-                    # Filter by similarity threshold
-                    relevant = [r for r in results if r.get("similarity", 0) >= self.RAG_SIMILARITY_THRESHOLD]
-                    if relevant:
-                        logger.info(f"RAG: {len(relevant)}/{len(results)} results above threshold {self.RAG_SIMILARITY_THRESHOLD}")
-                        rag_sources = [
-                            {
-                                "filename": r["metadata"].get("filename", r["metadata"].get("source", "unknown")),
-                                "snippet": r["document"][:200],
-                                "similarity": round(r.get("similarity", 0), 3)
-                            }
-                            for r in relevant
-                        ]
-                        rag_content = "Relevant documents:\n\n" + "\n\n---\n\n".join(
-                            f"[{s['filename']}]\n{r['document']}" for s, r in zip(rag_sources, relevant)
-                        )
-                        if len(rag_content) > 10000:
-                            rag_content = rag_content[:10000] + "\n[Truncated]"
-                        preface.append(untrusted_context_message("retrieved documents", rag_content))
-            except Exception as e:
-                logger.warning(f"RAG retrieval failed: {e}")
-
-        # Add web search if enabled
-        web_sources = []
-        if use_web:
-            try:
-                web_context, web_sources = comprehensive_web_search(
-                    message, time_filter=time_filter, return_sources=True
-                )
-                preface.append(untrusted_context_message("web search results", web_context))
-            except Exception as e:
-                logger.error(f"Web search failed: {e}")
-                preface.append({"role": "system", "content": "Web search encountered an error and could not retrieve results."})
-
-        # Process non-YouTube URLs in message (YouTube handled by preprocess_message)
-        # Skip auto-fetch for long pastes (the user already pasted the content —
-        # fetching every embedded link buries the actual question under
-        # hundreds of KB of duplicate page HTML and confuses the model) or for
-        # link-heavy pastes (>3 URLs typically means it's a boilerplate-laden
-        # blog post, not a "summarize this URL" request).
+        Skip auto-fetch for long pastes (the user already pasted the content,
+        and fetching every embedded link buries the actual question under
+        hundreds of KB of duplicate page HTML and confuses the model) or for
+        link-heavy pastes (>3 URLs typically means it's a boilerplate-laden
+        blog post, not a "summarize this URL" request)."""
+        msgs: list = []
         urls = extract_urls(message)
         non_yt_urls = [u for u in urls if not is_youtube_url(u)]
-        skip_url_fetch = len(message) > 2000 or len(non_yt_urls) > 3
-        if not skip_url_fetch:
-            for url in non_yt_urls:
-                result = fetch_webpage_content(url)
-                if result.get('success'):
-                    content = result.get('content', '')[:10000]
-                    preface.append(untrusted_context_message(
-                        f"web page: {url}",
-                        f"Content from {url}:\n\n{content}",
-                    ))
+        if len(message) > 2000 or len(non_yt_urls) > 3:
+            return msgs
+        for url in non_yt_urls:
+            result = fetch_webpage_content(url)
+            if result.get('success'):
+                content = result.get('content', '')[:10000]
+                msgs.append(untrusted_context_message(
+                    f"web page: {url}",
+                    f"Content from {url}:\n\n{content}",
+                ))
+        return msgs
 
-        # Skills index — progressive disclosure. Only injected when the
-        # model has the `manage_skills` tool available (agent_mode), and
-        # never in incognito mode (the user has explicitly opted out of
-        # context retention this turn). In plain chat mode the model can't
-        # call the tool anyway, so the index would be noise.
-        if agent_mode and not incognito and use_skills and self.skills_manager:
-            try:
-                idx = self.skills_manager.index_for(owner=owner)
-            except Exception as e:
-                logger.debug(f"Skills index unavailable: {e}")
-                idx = []
-            if idx:
-                by_cat: Dict[str, list] = {}
-                for s in idx:
-                    by_cat.setdefault(s.get("category") or "general", []).append(s)
-                lines = ["[Available skills — call manage_skills(action='view', name='...') to load one when relevant]"]
-                for cat in sorted(by_cat):
-                    lines.append(f"  {cat}:")
-                    for s in sorted(by_cat[cat], key=lambda x: x["name"]):
-                        desc = s.get("description") or ""
-                        lines.append(f"    - {s['name']}: {desc}" if desc else f"    - {s['name']}")
-                preface.append(untrusted_context_message("available skills index", "\n".join(lines)))
-
-        return preface, rag_sources, web_sources
+    def _skills_block(self, owner: Optional[str]):
+        """Skills index, progressive disclosure. Only planned when the model has the `manage_skills` tool
+        (agent_mode), and never in incognito mode (the user has opted out of context retention this turn). In
+        plain chat mode the model can't call the tool anyway, so the index would be noise."""
+        try:
+            idx = self.skills_manager.index_for(owner=owner)
+        except Exception as e:
+            logger.debug(f"Skills index unavailable: {e}")
+            idx = []
+        if not idx:
+            return []
+        by_cat: Dict[str, list] = {}
+        for s in idx:
+            by_cat.setdefault(s.get("category") or "general", []).append(s)
+        lines = ["[Available skills — call manage_skills(action='view', name='...') to load one when relevant]"]
+        for cat in sorted(by_cat):
+            lines.append(f"  {cat}:")
+            for s in sorted(by_cat[cat], key=lambda x: x["name"]):
+                desc = s.get("description") or ""
+                lines.append(f"    - {s['name']}: {desc}" if desc else f"    - {s['name']}")
+        return [untrusted_context_message("available skills index", "\n".join(lines))]
