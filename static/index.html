@@ -1207,9 +1207,7 @@
       if (el) {
         el.textContent = 'Type /setup, then choose Local models or API.';
       }
-      fetch('/api/version').then(function(r){return r.json()}).then(function(d){
-        if (d.version) window._appVersion = d.version;
-      }).catch(function(){});
+      // window._appVersion is set by buildBadge.js from its /api/version check.
     })();
     </script>
     <div id="chat-history" class="chat-history" role="log" aria-live="polite"></div>
@@ -3255,6 +3253,8 @@
 
 
 <!-- Load modules in this order -->
+<!-- First module: shares duplicate boot GETs across every module below -->
+<script type="module" src="/static/js/sharedGet.js"></script>
 <script type="module" src="/static/js/storage.js"></script>
 <script type="module" src="/static/js/ui.js"></script>
 <!-- Before the built-in pages: it routes #mod/... and old page hashes first (docs/mods.md) -->

@@ -177,7 +177,9 @@ let _calendarsError = null;
 // every list/render path calls _fetchCalendars, but we only want to
 // hit the remote server lazily on the first user open.
 let _caldavSyncedOnce = false;
-async function _fetchCalendars() {
+// `sync: false` reads the calendar list without the CalDAV/Google pull (the
+// boot badge prefetch below: the pull waits for the user's first open).
+async function _fetchCalendars({ sync = true } = {}) {
   _calendarsError = null;
   try {
     const res = await fetch(`${API_BASE}/api/calendar/calendars`, { credentials: 'same-origin' });
@@ -193,7 +195,7 @@ async function _fetchCalendars() {
   // First open: fire a background CalDAV pull. We don't await — the
   // initial render uses whatever's already cached locally, and the
   // sync's writes show up on the next paint after it resolves.
-  if (!_caldavSyncedOnce) {
+  if (sync && !_caldavSyncedOnce) {
     _caldavSyncedOnce = true;
     _syncCaldav(false);
   }
@@ -3639,7 +3641,7 @@ function _loadCache() {
   _loadCache();
   _updateBadge();
   try {
-    await _fetchCalendars();
+    await _fetchCalendars({ sync: false });
     _saveCache();
     const [s, e] = _monthRange(new Date());
     await _fetchEvents(s, e);

@@ -60,6 +60,7 @@ function _paint(v) {
 async function _check() {
   let v;
   try { v = await _json('/api/version'); } catch (_) { return; }   // restarting
+  if (v && v.version) window._appVersion = v.version;   // read by app.js
   if (!_loaded) _loaded = v;
   // Started by hand after a failed restart: drop the failure note.
   if (_deployNote.startsWith('Server did not') && v.started !== _loaded.started) _deployNote = '';
@@ -140,7 +141,7 @@ function init() {
     });
   }
   _check();
-  _checkDeploy(false);
+  _checkDeploy(false);   // its follow-up version check shares the request above (sharedGet.js)
   setInterval(_check, 60000);
   setInterval(() => { if (document.visibilityState === 'visible' && !(_deploy && _deploy.denied)) _checkDeploy(false); },
               STATUS_EVERY_MS);

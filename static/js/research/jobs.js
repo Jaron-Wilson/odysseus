@@ -46,12 +46,20 @@ export function adoptSession(sessionId) {
   _reconnectActive();
 }
 
+// The recent-research list is read once, then again only when the set of
+// running jobs changes (one finished or started elsewhere), not on every poll.
+let _activeSig = null;
+
 async function _reconnectActive() {
   try {
     // Reconnect to running tasks
     const res = await fetch(`${_apiBase}/api/research/active`, { credentials: 'same-origin' });
+    let needLibrary = _activeSig === null;
     if (res.ok) {
       const data = await res.json();
+      const sig = (data.active || []).map(t => t.session_id).sort().join(',');
+      if (sig !== _activeSig) needLibrary = true;
+      _activeSig = sig;
       for (const task of (data.active || [])) {
         if (_jobs.some(j => j.id === task.session_id)) continue;
         const job = {
@@ -69,8 +77,11 @@ async function _reconnectActive() {
     }
 
     // Load recent completed research from disk
-    const libRes = await fetch(`${_apiBase}/api/research/library?sort=recent&limit=20`, { credentials: 'same-origin' });
-    if (libRes.ok) {
+    const libRes = needLibrary
+      ? await fetch(`${_apiBase}/api/research/library?sort=recent&limit=20`, { credentials: 'same-origin' })
+      : null;
+    if (libRes && !libRes.ok) _activeSig = null;   // retry a failed read next poll
+    if (libRes && libRes.ok) {
       const libData = await libRes.json();
       const dismissed = _loadDismissed();
       for (const item of (libData.research || [])) {
@@ -92,7 +103,7 @@ async function _reconnectActive() {
     }
 
     _notify();
-  } catch {}
+  } catch { _activeSig = null; }
 }
 
 function _parseDuration(s) {

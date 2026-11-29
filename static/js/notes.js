@@ -397,17 +397,24 @@ function _undoArchive(note, prevIdx) {
   });
 }
 
+// When the active (not archived) list was last read, so the boot reminder
+// loop can reuse the badge's read instead of asking again.
+let _activeNotesAt = 0;
+
 async function _fetchNotes() {
   _loading = true;
   try {
-    const url = `${API_BASE}/api/notes${_showingArchived ? '?archived=true' : ''}`;
+    const archived = _showingArchived;
+    const url = `${API_BASE}/api/notes${archived ? '?archived=true' : ''}`;
     const res = await fetch(url, { credentials: 'same-origin' });
-    if (!res.ok) { _notes = []; return; }
+    if (!res.ok) { _notes = []; _activeNotesAt = 0; return; }
     const data = await res.json();
     _notes = data.notes || data || [];
+    _activeNotesAt = archived ? 0 : Date.now();
   } catch (e) {
     console.error('Failed to fetch notes:', e);
     _notes = [];
+    _activeNotesAt = 0;
   } finally {
     _loading = false;
   }
@@ -5059,6 +5066,8 @@ async function _commitNoteReorder() {
 // Background reminder loop — runs whether panel is open or not
 async function _initReminders() {
   try {
+    // The idle badge refresh (app.js) usually read the list moments ago.
+    if (_activeNotesAt && Date.now() - _activeNotesAt < 30000) { _startReminderLoop(); return; }
     const res = await fetch(`${API_BASE}/api/notes`, { credentials: 'same-origin' });
     if (res.ok) {
       const data = await res.json();
