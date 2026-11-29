@@ -1,5 +1,10 @@
 fastapi
 uvicorn
+# uvicorn uses these by itself when they are installed (no code or flag change): uvloop's event loop and the
+# httptools HTTP parser are faster than asyncio's loop and h11 for many small requests and SSE streams.
+# uvloop has no Windows build, so Windows keeps the asyncio loop.
+uvloop; sys_platform != "win32"
+httptools
 python-multipart
 python-dotenv
 httpx
