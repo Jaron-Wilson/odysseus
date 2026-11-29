@@ -8,10 +8,15 @@
 // (/api/models) waits until the model picker is opened. A chat is in the
 // address (#<chat id>, the same as the full app) and a mod as #mod/<id>/<tab>,
 // so a refresh shows the same thing.
+//
+// A turn that waits on the user (a held Google write, a propose_plan plan,
+// an ask_user question) gets its card from cards.js; answering one attaches
+// to the run the server starts with the answer.
 
 import { api, chatStream, readSSE, resumeStream, HttpError } from './api.js';
 import { render, plain, esc } from './md.js';
 import * as Mods from './mods.js';
+import * as Cards from './cards.js';
 import { parseHash } from '../modLinksCore.js';
 
 const $ = (id) => document.getElementById(id);
@@ -154,8 +159,9 @@ function mdEl(text, live = false) {
   return div;
 }
 
-/** An assistant message from history: its steps (text and tool calls) in order. */
-function aiFromHistory(m) {
+/** An assistant message from history: its steps (text and tool calls) in order.
+ *  `last`: the chat's newest message (an unanswered ask_user question gets its buttons). */
+function aiFromHistory(m, last = false) {
   const meta = m.metadata || {};
   const label = modelName(meta.actual_model || meta.model || '');
   const el = aiEl(label);
@@ -170,9 +176,16 @@ function aiFromHistory(m) {
     for (let r = 0; r < max; r++) {
       const txt = String(rounds[r] || '');
       if (txt.trim()) { body.appendChild(mdEl(txt)); any = true; }
-      for (const ev of byRound[r + 1] || []) body.appendChild(toolEl(ev, toolState(ev)));
+      for (const ev of byRound[r + 1] || []) {
+        body.appendChild(toolEl(ev, toolState(ev)));
+        // A held call or a plan: its Approve / Deny card under the step.
+        for (const c of Cards.cardsFor(ev)) body.appendChild(c);
+      }
     }
     if (!any && content.trim()) body.appendChild(mdEl(content));
+    const aq = last && meta.tool_events.map(Cards.askFromEvent).filter(Boolean).pop();
+    const ask = aq && Cards.askCard(aq);
+    if (ask) body.appendChild(ask);
   } else {
     body.appendChild(mdEl(content));
   }
@@ -181,9 +194,27 @@ function aiFromHistory(m) {
   return el;
 }
 
-function msgEl(m) {
-  if (m.role === 'user') return userEl(contentText(m.content).replace(/\s*\[\d+ attachment\(s\)\]$/, ''));
-  if (m.role === 'assistant') return aiFromHistory(m);
+// The message the server posts when an approval or a plan is answered
+// (src/screen_control_resume.py start_turn): shown as its first line only.
+const ANSWER_SOURCES = new Set(['action_approved', 'action_denied', 'native_plan_approved', 'native_plan_denied']);
+const ANSWER_RE = /^\[((?:Google change|OpenCode chat|Plan) (?:approved|denied) · [^\]\n]*)\]/;
+
+function answerNote(text) {
+  const el = document.createElement('div');
+  el.className = 'msg note';
+  el.textContent = text;
+  return el;
+}
+
+function msgEl(m, last = false) {
+  if (m.role === 'user') {
+    const text = contentText(m.content);
+    const src = (m.metadata || {}).source;
+    const hit = ANSWER_RE.exec(text);
+    if (hit && (ANSWER_SOURCES.has(src) || !src)) return answerNote(hit[1]);
+    return userEl(text.replace(/\s*\[\d+ attachment\(s\)\]$/, ''));
+  }
+  if (m.role === 'assistant') return aiFromHistory(m, last);
   return null;
 }
 
@@ -199,7 +230,7 @@ function drawHistory() {
   S.shownFrom = Math.max(0, S.hist.length - PAGE);
   const frag = document.createDocumentFragment();
   for (let i = S.shownFrom; i < S.hist.length; i++) {
-    const e = msgEl(S.hist[i]);
+    const e = msgEl(S.hist[i], i === S.hist.length - 1);
     if (e) frag.appendChild(e);
   }
   if (S.shownFrom > 0) frag.prepend(moreBtn());
@@ -278,9 +309,24 @@ class LiveReply {
     if ((ev.tool || '').toLowerCase() === 'ask_user') return;
     this._start();
     const running = [...this.body.querySelectorAll('details.tool.running')];
-    const d = running.find((x) => x.dataset.tool === (ev.tool || '')) || running[0];
+    let d = running.find((x) => x.dataset.tool === (ev.tool || '')) || running[0];
     if (d) fillTool(d, ev, toolState(ev));
-    else { this._endSeg(); this.body.appendChild(toolEl(ev, toolState(ev))); }
+    else { this._endSeg(); d = toolEl(ev, toolState(ev)); this.body.appendChild(d); }
+    // A held call or a plan waits for the user: Approve / Deny under the step.
+    const cards = Cards.cardsFor(ev);
+    if (cards.length) {
+      const stick = nearBottom();
+      d.after(...cards);
+      if (stick) toBottom();
+    }
+  }
+  ask(aq) {
+    const el = Cards.askCard(aq);
+    if (!el) return;
+    this._start();
+    this._endSeg();
+    this.body.appendChild(el);
+    toBottom();
   }
   error(msg) {
     this._start();
@@ -317,6 +363,7 @@ function onEvent(view, j, evName) {
     case 'agent_step': view.step(); break;
     case 'tool_start': view.toolStart(j); break;
     case 'tool_output': view.toolOutput(j); break;
+    case 'ask_user': view.ask(j.data || {}); break;
     case 'model_info': if (j.model) view.meta.textContent = modelName(j.model); break;
     case 'model_actual': if (j.model) view.meta.textContent = modelName(j.model); break;
     case 'auto_route': {
@@ -378,12 +425,62 @@ function detach() {
   if (S.live) { S.live.ctrl.abort(); S.live = null; }
 }
 
+/** Attach to the chat's running reply. False when none was running. */
 async function tryResume(sid) {
   const view = new LiveReply('');
   msgsEl.appendChild(view.el);
   const out = await runStream(sid, view, (signal) => resumeStream(sid, signal));
-  if (out === null && !view.el.isConnected) return;
+  if (out === null && !view.el.isConnected) return false;
   touchSession(sid);
+  return true;
+}
+
+/** Draw the open chat again from the server (after a run this page did not see). */
+async function reloadHistory(sid) {
+  let data;
+  try { data = await api(`/api/history/${encodeURIComponent(sid)}`); } catch (_) { return; }
+  if (S.cur !== sid || (S.live && S.live.sid === sid)) return;
+  S.hist = Array.isArray(data.history) ? data.history : [];
+  drawHistory();
+  addMissingCards(sid);
+}
+
+/** Still-waiting approvals and plans the drawn messages do not show (an older page, a refresh). */
+async function addMissingCards(sid) {
+  let cards;
+  try { cards = await Cards.missingPending(sid, msgsEl); } catch (_) { return; }
+  if (!cards.length || S.cur !== sid) return;
+  const stick = nearBottom();
+  const wrap = document.createElement('div');
+  wrap.className = 'cards-tail';
+  wrap.append(...cards);
+  const liveEl = S.live && S.live.sid === sid ? S.live.view.el : null;
+  if (liveEl && liveEl.parentNode === msgsEl) msgsEl.insertBefore(wrap, liveEl);
+  else msgsEl.appendChild(wrap);
+  if (stick) toBottom();
+}
+
+/**
+ * An approval or plan was answered: the server carries the chat on as a
+ * detached run (routes/action_approvals_routes.py _resume). Attach to it, like
+ * the full app's cards do; when there is none to attach to (it finished
+ * already, or another tab's turn has the chat), draw the chat again once it
+ * is done.
+ */
+async function onResumed(sid, resuming) {
+  if (sid !== S.cur || (S.live && S.live.sid === sid)) return;
+  if (resuming && await tryResume(sid)) {
+    // Keep S.hist the server's (Retry truncates by its index).
+    if (S.cur === sid && !S.live) reloadHistory(sid);
+    return;
+  }
+  for (let i = 0; i < 120 && S.cur === sid; i++) {
+    let r;
+    try { r = await fetch(`/api/chat/stream_status/${encodeURIComponent(sid)}`, { credentials: 'same-origin' }); } catch (_) { r = null; }
+    if (r && r.status === 404) break;
+    await new Promise((ok) => setTimeout(ok, 1000));
+  }
+  if (S.cur === sid) reloadHistory(sid);
 }
 
 // ── Sending ──────────────────────────────────────────────────────────────
@@ -408,6 +505,22 @@ async function ensureChat(firstText) {
 async function send(text, { retry = false } = {}) {
   text = String(text || '').trim();
   if (!text) return;
+  // "yes" / "no" (and "approve" / "deny") with exactly one approval or plan
+  // waiting in this chat: that is the button, not a message.
+  const verb = !retry && S.cur && Cards.typedAnswer(text);
+  if (verb) {
+    const waiting = Cards.pendingCards(msgsEl);
+    if (waiting.length === 1) {
+      input.value = '';
+      autosize();
+      waiting[0].scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+      toast(verb === 'approve' ? 'Approving the request above' : 'Denying the request above', 2000);
+      Cards.answer(waiting[0], verb);
+      return;
+    }
+  }
+  // Answering by typing: the question's buttons are spent.
+  msgsEl.querySelectorAll('.fask').forEach((e) => e.remove());
   let sid;
   try { sid = await ensureChat(text); } catch (e) { toast(`Could not start a chat: ${e.message}`); return; }
   if (!retry) { input.value = ''; autosize(); }
@@ -527,6 +640,8 @@ async function openChat(sid) {
   // tab, the phone, before a refresh). Reattach to it.
   const last = S.hist[S.hist.length - 1];
   if (last && last.role === 'user') tryResume(sid);
+  // A held call or plan still waiting keeps its card after a refresh.
+  addMissingCards(sid);
 }
 
 function newChat() {
@@ -699,6 +814,7 @@ function wire() {
 
 async function boot() {
   wire();
+  Cards.init({ onResumed, onPick: (label) => send(label) });
   Mods.init({
     onOpen: (k) => {
       const [mod, tab] = k.split(':');
