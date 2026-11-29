@@ -47,11 +47,42 @@ SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 # instances created within the process, not just the primary application engine.
 # The isinstance(sqlite3.Connection) check ensures that this PRAGMA foreign_keys=ON
 # configuration remains a no-op when using non-SQLite database backends.
+#
+# Each connection also waits up to SQLITE_BUSY_TIMEOUT_MS for a lock instead of
+# failing with "database is locked" at once, and an on-disk database runs in
+# WAL mode: readers no longer block on a writer (the chat stream saving a reply
+# while the sidebar lists chats), and a commit appends to the -wal file instead
+# of rewriting pages through a rollback journal. WAL needs every process on the
+# same host (true for this app; not for a database on a network share), so it
+# can be turned off with ODYSSEUS_SQLITE_WAL=0. The mode is stored in the file:
+# turning it off later needs "PRAGMA journal_mode=DELETE" once.
+SQLITE_BUSY_TIMEOUT_MS = int(os.getenv("ODYSSEUS_SQLITE_BUSY_TIMEOUT_MS", "5000"))
+SQLITE_WAL = os.getenv("ODYSSEUS_SQLITE_WAL", "1").strip().lower() not in ("0", "false", "no", "off")
+
+
+def _sqlite_is_on_disk(cursor) -> bool:
+    try:
+        row = cursor.execute("PRAGMA database_list").fetchone()
+    except sqlite3.Error:
+        return False
+    return bool(row and row[2])        # the main database's file; "" for :memory: and temp
+
+
 @event.listens_for(Engine, "connect")
 def set_sqlite_pragma(dbapi_connection, connection_record):
     if isinstance(dbapi_connection, sqlite3.Connection):
         cursor = dbapi_connection.cursor()
         cursor.execute("PRAGMA foreign_keys=ON")
+        cursor.execute(f"PRAGMA busy_timeout={max(0, SQLITE_BUSY_TIMEOUT_MS)}")
+        if SQLITE_WAL and _sqlite_is_on_disk(cursor):
+            try:
+                mode = cursor.execute("PRAGMA journal_mode=WAL").fetchone()
+                if mode and str(mode[0]).lower() == "wal":
+                    # Durable across a crash of the app; a power cut may lose
+                    # the last commits, never corrupt the file.
+                    cursor.execute("PRAGMA synchronous=NORMAL")
+            except sqlite3.Error as e:          # read-only file, locked by a non-WAL reader
+                logger.debug("SQLite WAL not enabled: %s", e)
         cursor.close()
 
 
