@@ -5,7 +5,9 @@ import uuid
 import logging
 from typing import Dict, Any
 
-from fastapi import APIRouter, Request, HTTPException
+from typing import Optional
+
+from fastapi import APIRouter, Request, HTTPException, Query
 
 from core.models import ChatMessage
 from core.database import SessionLocal, ChatMessage as DbChatMessage, Session as DbSession
@@ -44,7 +46,16 @@ def setup_history_routes(session_manager) -> APIRouter:
     router = APIRouter(tags=["history"])
 
     @router.get("/api/history/{session_id}")
-    async def get_session_history(request: Request, session_id: str) -> Dict[str, Any]:
+    async def get_session_history(
+        request: Request,
+        session_id: str,
+        limit: Optional[int] = Query(None, ge=1, le=5000),
+        before: Optional[int] = Query(None, ge=0),
+    ) -> Dict[str, Any]:
+        """The chat's visible messages. Without ``limit`` (what older clients send) all of them; the largest chats
+        are several MB. With ``limit`` only the last ``limit`` messages before index ``before`` (default: the end),
+        and ``start`` (the index of the first one returned), ``total`` and ``has_more`` to page back with
+        ``before=start``. Indexes count the visible messages, oldest first."""
         _verify_session_owner(request, session_id)
         try:
             session = session_manager.get_session(session_id)
@@ -114,8 +125,17 @@ def setup_history_routes(session_manager) -> APIRouter:
             finally:
                 db.close()
 
+        page: Dict[str, Any] = {}
+        if limit is not None or before is not None:
+            total = len(history_dict)
+            end = total if before is None else min(before, total)
+            start = max(0, end - limit) if limit is not None else 0
+            history_dict = history_dict[start:end]
+            page = {"start": start, "total": total, "has_more": start > 0}
+
         return {
             "history": history_dict,
+            **page,
             "model": session.model,
             "endpoint_url": session.endpoint_url,
             "name": session.name,
