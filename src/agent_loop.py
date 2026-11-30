@@ -1790,6 +1790,21 @@ def _append_tool_results(
         )
 
 
+# The most reasoning kept per round in round_texts (shown collapsed on reload).
+_MAX_ROUND_REASONING = 20000
+
+
+def _with_round_reasoning(text: str, reasoning: str) -> str:
+    """A round's saved text with its streamed reasoning in front, as a
+    <think> block. Reasoning tokens ({delta, thinking: true}) are kept out of
+    the reply itself, so without this a reopened chat lost every round's
+    Thinking section (the live stream had shown it)."""
+    r = (reasoning or "").strip()
+    if not r or "<think" in (text or "").lower():
+        return text
+    return f"<think>{r[:_MAX_ROUND_REASONING]}</think>\n\n{text}".rstrip()
+
+
 def _compute_final_metrics(
     messages: List[Dict],
     full_response: str,
@@ -3354,7 +3369,7 @@ async def stream_agent_loop(
         # persisted text either — otherwise it streams once and then disappears
         # on reload (#3222 follow-up).
         cleaned_round = strip_tool_blocks(round_response, skip_fenced=(_is_api_model and not used_native)).strip()
-        round_texts.append(cleaned_round)
+        round_texts.append(_with_round_reasoning(cleaned_round, round_reasoning))
 
         if not tool_blocks:
             # ── Completion verifier (mechanism 3a) ────────────────────

@@ -167,8 +167,13 @@ function aiFromHistory(m, last = false) {
   const el = aiEl(label);
   const body = el.querySelector('.body');
   const content = contentText(m.content);
+  // The server keeps a reply's reasoning out of its text, in metadata.thinking
+  // (routes/chat_helpers.py save_assistant_response); shown as the Thinking block.
+  const thought = typeof meta.thinking === 'string' && meta.thinking.trim()
+    ? `<think${meta.thinking_time ? ` time="${esc(String(meta.thinking_time))}"` : ''}>${meta.thinking}</think>\n\n` : '';
   if (Array.isArray(meta.tool_events) && meta.tool_events.length) {
-    const rounds = Array.isArray(meta.round_texts) ? meta.round_texts : [];
+    const rounds = (Array.isArray(meta.round_texts) ? meta.round_texts : []).slice();
+    if (thought && !rounds.some((r) => /<think/i.test(String(r || '')))) rounds[0] = thought + String(rounds[0] || '');
     const byRound = {};
     for (const ev of meta.tool_events) (byRound[ev.round || 1] = byRound[ev.round || 1] || []).push(ev);
     const max = Math.max(rounds.length, ...Object.keys(byRound).map(Number));
@@ -182,12 +187,12 @@ function aiFromHistory(m, last = false) {
         for (const c of Cards.cardsFor(ev)) body.appendChild(c);
       }
     }
-    if (!any && content.trim()) body.appendChild(mdEl(content));
+    if (!any && (content.trim() || thought)) body.appendChild(mdEl(thought + content));
     const aq = last && meta.tool_events.map(Cards.askFromEvent).filter(Boolean).pop();
     const ask = aq && Cards.askCard(aq);
     if (ask) body.appendChild(ask);
   } else {
-    body.appendChild(mdEl(content));
+    body.appendChild(mdEl(thought + content));
   }
   if (meta.cancelled) body.insertAdjacentHTML('beforeend', '<div class="muted" style="font-size:13px">Stopped</div>');
   el._raw = content;
@@ -274,6 +279,7 @@ class LiveReply {
     this.segText = '';
     this.frame = 0;
     this.el._raw = '';
+    this.thinkAt = 0;           // when the open thinking block started (0: none open)
   }
   _start() { if (!this.started) { this.started = true; this.body.innerHTML = ''; } }
   _paint() {
@@ -283,15 +289,33 @@ class LiveReply {
     this.seg.innerHTML = render(this.segText, { live: true });
     if (stick) toBottom();
   }
-  delta(s) {
+  /** Text from the model. `thinking`: a reasoning token (the server flags
+   *  them {delta, thinking: true}, src/llm_core.py); they go in a <think>
+   *  block, so they show as the collapsible Thinking section, not the answer. */
+  delta(s, thinking = false) {
     this._start();
     if (!this.seg) { this.seg = document.createElement('div'); this.seg.className = 'md'; this.segText = ''; this.body.appendChild(this.seg); }
-    this.segText += s;
-    this.raw += s;
+    let add = s;
+    if (thinking && !this.thinkAt) { this.thinkAt = Date.now(); add = '<think>' + add; }
+    else if (!thinking && this.thinkAt) { this._closeThink(); }
+    this.segText += add;
+    this.raw += add;
     this.el._raw = this.raw;
     if (!this.frame) this.frame = requestAnimationFrame(() => this._paint());
   }
+  /** End the open thinking block: "Thought for Ns", collapsed. */
+  _closeThink() {
+    if (!this.thinkAt) return;
+    const secs = ((Date.now() - this.thinkAt) / 1000).toFixed(1);
+    this.thinkAt = 0;
+    const tag = `<think time="${secs}">`;
+    const swap = (t) => { const i = t.lastIndexOf('<think>'); return i < 0 ? t : t.slice(0, i) + tag + t.slice(i + 7); };
+    this.segText = swap(this.segText) + '</think>\n\n';
+    this.raw = swap(this.raw) + '</think>\n\n';
+    this.el._raw = this.raw;
+  }
   _endSeg() {
+    this._closeThink();
     if (this.frame) { cancelAnimationFrame(this.frame); this._paint(); }
     if (this.seg) { this.seg.innerHTML = render(this.segText); if (!this.segText.trim()) this.seg.remove(); }
     this.seg = null;
@@ -358,7 +382,7 @@ function onEvent(view, j, evName) {
     view.error(j.text || (j.error && (j.error.message || j.error)) || `Error ${j.status || ''}`.trim());
     return;
   }
-  if (typeof j.delta === 'string' && j.delta) { view.delta(j.delta); return; }
+  if (typeof j.delta === 'string' && j.delta) { view.delta(j.delta, !!j.thinking); return; }
   switch (j.type) {
     case 'agent_step': view.step(); break;
     case 'tool_start': view.toolStart(j); break;
@@ -502,6 +526,22 @@ async function ensureChat(firstText) {
   return s.id;
 }
 
+/**
+ * With Tools on, the same tools the full app's Agent mode sends: its Web
+ * search and Shell switches (static/app.js loadToolPref), read from the same
+ * saved settings, on unless the user turned them off there. Without them the
+ * server took web_search, web_fetch and bash away from every /fast turn, so
+ * "how long to get to X" had no way to look anything up and "check it on my
+ * phone" no shell (adb). The server still applies the user's privileges and
+ * the admin's disabled tools, and risky calls still ask (src/tool_security.py).
+ */
+function agentToolFlags(store = localStorage) {
+  let st = {};
+  try { st = JSON.parse(store.getItem('odysseus-toggles') || '{}') || {}; } catch (_) { st = {}; }
+  const on = (k) => (Object.prototype.hasOwnProperty.call(st, `${k}_agent`) ? !!st[`${k}_agent`] : true);
+  return { allow_web_search: on('web') ? 'true' : undefined, allow_bash: on('bash') ? 'true' : undefined };
+}
+
 async function send(text, { retry = false } = {}) {
   text = String(text || '').trim();
   if (!text) return;
@@ -532,6 +572,7 @@ async function send(text, { retry = false } = {}) {
   if (S.live && S.live.sid !== sid) detach();
   const out = await runStream(sid, view, (signal) => chatStream({
     message: text, session: sid, mode: S.tools ? 'agent' : 'chat',
+    ...(S.tools ? agentToolFlags() : {}),
   }, signal));
   if (out === 'queued') return;
   if (view.raw) S.hist.push({ role: 'assistant', content: view.raw });

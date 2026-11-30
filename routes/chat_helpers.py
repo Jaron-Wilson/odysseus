@@ -893,6 +893,29 @@ STOPPED_NO_OUTPUT = "_Stopped before any answer was written._"
 STOPPED_WHILE_THINKING = "_Stopped while still thinking \u2014 no answer was written._"
 
 
+# The most reasoning kept with one reply (metadata.thinking). Long chains of
+# thought are rare and only shown behind a collapsed toggle.
+MAX_SAVED_REASONING = 60000
+
+
+def reasoning_metadata(reasoning: str, metrics: dict | None = None,
+                       extra: dict | None = None) -> dict | None:
+    """`extra` plus the reply's streamed reasoning as `thinking`, for
+    save_assistant_response(extra_metadata=...).
+
+    Reasoning that arrives flagged {delta, thinking: true} (reasoning_content
+    from vLLM / llama.cpp, or a <think> block llm_core split off) never goes
+    into the saved text; without this it was simply lost, and an old chat
+    showed no Thinking block. An agent reply with tool calls keeps its
+    reasoning per round in round_texts instead (src/agent_loop.py), so it is
+    not added again here."""
+    md = dict(extra) if extra else {}
+    text = (reasoning or "").strip()
+    if text and not (metrics or {}).get("tool_events"):
+        md["thinking"] = text[:MAX_SAVED_REASONING]
+    return md or None
+
+
 def stopped_response_for_save(full_response: str, metadata: dict | None = None):
     """Content and metadata for a run that was cancelled.
 
