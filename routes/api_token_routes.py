@@ -28,6 +28,8 @@ ALLOWED_SCOPES = {
     "cookbook:read",
     "cookbook:launch",
     "inbound:read",
+    # Write-only: report one device's position to /api/location (the car app).
+    "location",
 }
 TOKEN_PROFILES = {
     "chat": ["chat"],

@@ -263,3 +263,71 @@ def test_pages_send_the_device_and_default_off():
     assert "fd.append('device_id', deviceLocation.deviceId())" in chat
     html = (ROOT / "static" / "index.html").read_text(encoding="utf-8")
     assert 'id="set-loc-toggle"' in html and "/static/js/deviceLocation.js" in html
+
+
+# ── A non-browser device (the car's logging app) with an API token ─────────
+
+def _token_client(loc, monkeypatch, scopes, owner="ann"):
+    from fastapi import FastAPI, Request
+    from fastapi.testclient import TestClient
+    import routes.location_routes as R
+    real = R.require_user                       # refuses any API token outright
+    monkeypatch.setattr(R, "require_user",
+                        lambda request: real(request) if getattr(request.state, "api_token", False) else "ann")
+    app = FastAPI()
+
+    @app.middleware("http")
+    async def as_token(request: Request, call_next):
+        if request.headers.get("x-test-token"):
+            request.state.api_token = True
+            request.state.api_token_owner = owner
+            request.state.api_token_scopes = scopes
+            request.state.current_user = "api"
+        return await call_next(request)
+
+    app.include_router(R.setup_location_routes())
+    return TestClient(app)
+
+
+def test_a_location_token_writes_its_owners_position_and_never_reads(loc, monkeypatch):
+    c = _token_client(loc, monkeypatch, ["location"])
+    tok = {"x-test-token": "1"}
+    r = c.post("/api/location", headers=tok, json={"device_id": "car", "lat": 37.2, "lon": -79.2,
+                                                    "accuracy": 5, "label": "car"})
+    assert r.status_code == 200 and r.json()["device_id"] == "car"
+    car = loc.devices("ann")["car"]
+    assert car["label"] == "car" and car["source"] == "api token" and car["lat"] == 37.2
+    assert loc.devices("api") == {}                                          # the owner's, not the "api" pseudo-user's
+    assert c.get("/api/location", headers=tok).status_code == 403           # a token never reads
+    assert c.put("/api/location/home", headers=tok, json={"address": "x"}).status_code == 403
+    # It cannot overwrite or forget a browser's position, only its own.
+    c.post("/api/location", json={"device_id": "web-a", "lat": 37, "lon": -79, "label": "phone"})
+    assert c.post("/api/location", headers=tok, json={"device_id": "web-a", "lat": 1, "lon": 1}).status_code == 403
+    assert c.delete("/api/location/web-a", headers=tok).json()["removed"] is False
+    assert loc.devices("ann")["web-a"]["lat"] == 37
+    assert c.delete("/api/location/car", headers=tok).json()["removed"] is True
+    assert "car" not in loc.devices("ann")
+
+
+def test_a_token_without_the_location_scope_is_refused(loc, monkeypatch):
+    c = _token_client(loc, monkeypatch, ["chat"])
+    r = c.post("/api/location", headers={"x-test-token": "1"}, json={"device_id": "car", "lat": 1, "lon": 1})
+    assert r.status_code == 403 and loc.devices("ann") == {}
+    c = _token_client(loc, monkeypatch, ["location"], owner=None)
+    assert c.post("/api/location", headers={"x-test-token": "1"},
+                  json={"device_id": "car", "lat": 1, "lon": 1}).status_code == 403
+
+
+def test_the_car_answers_where_am_i_when_it_is_the_freshest(loc):
+    loc.update("ann", "web-phone", 37.1, -79.1, ts=NOW - 3000, label="phone", now=NOW)
+    loc.update("ann", "car", 37.3, -79.3, ts=NOW - 60, label="car", source="api token", now=NOW)
+    got = loc.resolve("ann", None, now=NOW)
+    assert got["lat"] == 37.3 and "car" in json.dumps(got)
+
+
+def test_location_scope_is_mintable_and_fenced_to_the_location_routes():
+    from routes.api_token_routes import _normalize_scopes
+    assert _normalize_scopes("location") == ["location"]
+    app_src = (ROOT / "app.py").read_text(encoding="utf-8")
+    assert 'set(matched_scopes) == {"location"} and not (' in app_src
+    assert 'path == "/api/location" or path.startswith("/api/location/"))' in app_src

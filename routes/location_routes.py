@@ -5,14 +5,36 @@ DELETE /api/location/{device_id}     forget it (the device's switch was turned o
 GET    /api/location                 the caller's own devices and home address
 PUT    /api/location/home            {address}: the home address ('' clears it)
 
-Browser sessions only (require_user): an API token never reads or writes a
-location, and every call is scoped to the signed-in user.
+Every call is scoped to the signed-in user. GET and PUT are browser sessions
+only (require_user). POST and DELETE also take an API token with the
+"location" scope, for a device that is not a browser (the car's logging app
+reports where the car is): the position is the token owner's, a token can
+only forget positions that a token wrote, and no token ever reads one.
 """
 from typing import Any, Dict
 
 from fastapi import APIRouter, HTTPException, Request
 
 from src.auth_helpers import require_user
+
+TOKEN_SOURCE = "api token"
+
+
+def _is_token(request: Request) -> bool:
+    return bool(getattr(request.state, "api_token", False))
+
+
+def _writer(request: Request) -> str:
+    """Who a POST/DELETE writes for: the signed-in user, or the owner of an
+    API token that has the "location" scope."""
+    if not _is_token(request):
+        return require_user(request)
+    if "location" not in (getattr(request.state, "api_token_scopes", None) or []):
+        raise HTTPException(403, "API token missing required scope: location")
+    owner = getattr(request.state, "api_token_owner", None)
+    if not owner:
+        raise HTTPException(403, "API token has no owner")
+    return owner
 
 
 def setup_location_routes() -> APIRouter:
@@ -30,11 +52,16 @@ def setup_location_routes() -> APIRouter:
     @router.post("/api/location")
     async def post_location(request: Request) -> Dict[str, Any]:
         from src import user_location
-        owner = require_user(request)
+        owner = _writer(request)
         b = await _body(request)
+        if _is_token(request):
+            prev = user_location.devices(owner).get(str(b.get("device_id") or "")) or {}
+            if prev and prev.get("source") != TOKEN_SOURCE:
+                raise HTTPException(403, "That device id belongs to a browser; use another one")
         try:
             saved = user_location.update(owner, b.get("device_id"), b.get("lat"), b.get("lon"),
-                                         accuracy=b.get("accuracy"), ts=b.get("ts"), label=b.get("label") or "")
+                                         accuracy=b.get("accuracy"), ts=b.get("ts"), label=b.get("label") or "",
+                                         source=TOKEN_SOURCE if _is_token(request) else "browser")
         except ValueError as e:
             raise HTTPException(400, str(e))
         return {"ok": True, "device_id": saved["device_id"]}
@@ -42,7 +69,11 @@ def setup_location_routes() -> APIRouter:
     @router.delete("/api/location/{device_id}")
     async def delete_location(device_id: str, request: Request) -> Dict[str, Any]:
         from src import user_location
-        owner = require_user(request)
+        owner = _writer(request)
+        if _is_token(request):
+            mine = user_location.devices(owner).get(device_id) or {}
+            if mine.get("source") != TOKEN_SOURCE:
+                return {"ok": True, "removed": False}
         return {"ok": True, "removed": user_location.forget(owner, device_id)}
 
     @router.get("/api/location")
