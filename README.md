@@ -363,10 +363,11 @@ Each chat can override the default with the Ask / Auto chip, and every decision 
 log. See [docs/auto-mode.md](docs/auto-mode.md).
 
 ### Outlook / Office 365 email
-Odysseus email accounts currently use IMAP/SMTP username-password auth. Outlook
-and Microsoft 365 generally require OAuth instead, so normal Microsoft mailbox
-passwords will fail. See [docs/email-outlook.md](docs/email-outlook.md) for the
-current limitation and the planned integration direction.
+Odysseus email accounts use IMAP/SMTP username-password auth, which Microsoft has
+turned off for Outlook and Microsoft 365. Outlook mail, calendar and contacts come
+from the [Outlook mod](https://github.com/Jaron-Wilson/odysseus-outlook) instead
+(Microsoft OAuth and Graph, personal and work or school accounts). See
+[docs/email-outlook.md](docs/email-outlook.md).
 
 ## Recently added
 

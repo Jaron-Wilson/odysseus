@@ -96,9 +96,10 @@ def _friendly_email_auth_error(protocol: str, host: str, error: object) -> str:
     if microsoft_basic_auth_failure:
         return (
             "Microsoft no longer accepts normal mailbox passwords for "
-            "Outlook/Office 365 IMAP/SMTP in most accounts. Odysseus "
-            "does not support Microsoft OAuth/Graph mail yet, so Outlook "
-            "accounts cannot be added with this password form."
+            "Outlook/Office 365 IMAP/SMTP in most accounts, so Outlook "
+            "accounts cannot be added with this password form. Use the "
+            "Outlook mod instead (Settings > Mods): it connects through "
+            "Microsoft OAuth/Graph."
         )
     return raw[:200]
 
