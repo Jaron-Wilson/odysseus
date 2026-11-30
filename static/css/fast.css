@@ -56,6 +56,12 @@ button.grp-title[aria-expanded="false"]::after { content: ' \25B8'; }
   background: color-mix(in srgb, var(--accent) 22%, transparent); color: var(--fg); flex: none; }
 .item .ic.off { opacity: .45; }
 .item .star { color: var(--accent); font-size: 12px; flex: none; }
+.loc-btn { display: flex; align-items: center; gap: 8px; margin: 4px 6px 0; padding: 6px 8px; border: 0; border-radius: 10px; background: none;
+  color: var(--muted); font: inherit; font-size: 13px; cursor: pointer; text-align: left; }
+.loc-btn:hover { background: var(--soft); }
+.loc-btn svg { width: 16px; height: 16px; flex: none; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+.loc-btn[aria-pressed="true"] { color: var(--accent); }
+#app.collapsed .loc-btn span { display: none; }
 .side-foot { display: flex; align-items: center; gap: 8px; padding: 8px 6px 2px; border-top: 1px solid var(--border); font-size: 13px; white-space: nowrap; }
 .avatar { width: 26px; height: 26px; border-radius: 50%; background: var(--accent); color: var(--bg); display: grid; place-items: center; font-weight: 700; font-size: 12px; flex: none; }
 .user { flex: 1; overflow: hidden; text-overflow: ellipsis; }

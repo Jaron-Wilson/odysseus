@@ -158,6 +158,7 @@ BUILTIN_TOOL_DESCRIPTIONS: Dict[str, str] = {
     "edit_image": "Edit an image in the gallery: upscale (increase resolution), remove background (rembg), inpaint (fill selected area), or harmonize (blend edits). Specify image ID and action.",
     "trigger_research": "Start a deep research job on any topic — appears in the Deep Research sidebar, streams progress, produces a detailed report. Use for 'research X', 'look into Y', 'do deep research on Z', 'investigate'. NOT a scheduled task — it runs now and surfaces in the sidebar.",
     "whats_new": "The pull requests merged into Odysseus (this app) and what each changed, newest first: list (with an optional query) or get one by number, with its description, files and whether the running server has it yet. Use for 'what changed with the voice call', 'what's new', 'what did PR 127 do', 'changelog', 'release notes', 'is that fix deployed'.",
+    "my_location": "Where the user is right now (the device they wrote from, their other devices, or their saved home address) and how long it takes to drive somewhere from there or from home: road time, distance and a Google Maps directions link. Use for 'how long to get to X', 'ETA to X', 'ETA from my home to X', 'how far is X', 'drive time', 'directions to X', 'where am I', 'near me'.",
     "chat_memory": "This chat's 'Needs to know' list, like memory but per chat, shown to you on every turn. Suggest an item when something worth keeping comes up (the task, a decision, who you are waiting on); the user decides. Add directly when the user says 'remember for this chat' or 'put it in needs to know'. Remove items that are done.",
     "manage_devices": "List, register, control or remove the user's devices (phone, tablet, desktop) and see what each one can be told to do. Use for 'what devices do I have', 'register my phone', 'add a device', or before sending a command so you know the device supports it. To make a device DO something, use action 'control': {\"action\":\"control\",\"name\":\"phone\",\"command\":\"open_app\",\"params\":{\"package\":\"com.bambulab.bambuhandy\"}}. Commands: open_app, open_url, list_apps, install_app, set_timer, set_alarm, speak. Use list_apps first if you do not know the exact package name, rather than guessing one. install_app only opens the store page; the user still has to tap install.",
     "notify_device": "Send a notification or a command to one of the user's own devices (phone, tablet, desktop) as a browser push notification. Use for 'send it to my phone', 'notify me', 'text me when it is done', 'remind me on my phone', 'push this to my phone', or to tell a device to do something it already knows how to do. This only SHOWS a notification. To OPEN a link or an app on a device, use manage_devices action 'control' (open_url / open_app) instead: it acts immediately, with no tap. Pass device to pick which one; omitting it sends to every device.",
@@ -451,6 +452,14 @@ class ToolIndex:
                    "release notes", "merged pr", "merged prs", "pull request", "pull requests",
                    "pr #", "deployed yet", "is it live", "new features", "latest changes"}):
             {"whats_new"},
+        # Where the user is and how long it takes to get somewhere
+        # (src/agent_tools/location_tool.py): "how long to get to the
+        # parking lot" found no tool and the agent guessed a drive time.
+        frozenset({"eta", "how long to get", "how long will it take", "how long its going to take",
+                   "how long it's going to take", "how long does it take to get", "drive time",
+                   "driving time", "how far", "directions", "where am i", "my location", "from here",
+                   "from my home", "from home", "near me", "nearby", "commute", "get there"}):
+            {"my_location"},
         # Shopping means looking things up on the web.
         frozenset({"amazon", "buy", "shop", "shopping", "product", "products",
                    "price", "prices", "order", "deal", "deals"}):

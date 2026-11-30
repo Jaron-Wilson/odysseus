@@ -981,6 +981,15 @@ async def _execute_tool_block(
             logger.warning("%s failed: %s", tool, e, exc_info=True)
             result = {"error": f"{tool}: {type(e).__name__}: {e}"[:400], "exit_code": 1}
         desc = f"{tool}: {((result or {}).get('thread') or {}).get('name', '')}"[:100]
+    elif tool == "my_location":
+        # Where the user is (src/user_location.py): their own devices only, never in a private chat.
+        desc = f"my_location: {content.split(chr(10))[0][:80]}"
+        from src.agent_tools import TOOL_HANDLERS
+        try:
+            result = await TOOL_HANDLERS["my_location"](content, {"owner": owner, "session_id": session_id})
+        except Exception as e:
+            logger.warning("my_location failed: %s", e, exc_info=True)
+            result = {"error": f"my_location: {type(e).__name__}: {e}"[:400], "exit_code": 1}
     elif tool == "notify_device":
         desc = f"notify_device: {content.split(chr(10))[0][:80]}"
         from src.agent_tools import TOOL_HANDLERS

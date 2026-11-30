@@ -732,6 +732,9 @@ from routes.overlay_routes import setup_overlay_routes
 app.include_router(setup_overlay_routes())
 from routes.chat_prefs_routes import setup_chat_prefs_routes
 app.include_router(setup_chat_prefs_routes())
+# Opt-in per-device location, for "how long from here to X" (src/user_location.py).
+from routes.location_routes import setup_location_routes
+app.include_router(setup_location_routes())
 # Approvals: Ask or Auto, the safety check model, the Auto mode log (src/auto_mode.py).
 from routes.auto_mode_routes import setup_auto_mode_routes
 app.include_router(setup_auto_mode_routes())

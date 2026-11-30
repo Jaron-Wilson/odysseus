@@ -145,12 +145,28 @@ export function md(src) {
   return out.join('');
 }
 
+// Other spellings of a thinking block, as the full app reads them
+// (static/js/markdown.js normalizeThinkingMarkup): <thinking>, <thought>, and
+// Gemma's <|channel>thought ... <channel|>. All become <think>.
+export function normalizeThink(text) {
+  let t = String(text || '');
+  t = t.replace(/<(?:thinking|thought)(\s+[^>]*)?>/gi, (_m, attrs = '') => `<think${attrs || ''}>`)
+    .replace(/<\/(?:thinking|thought)>/gi, '</think>');
+  t = t.replace(/<\|channel>thought\s*\n?([\s\S]*?)(<channel\|>|$)\s*/gi, (_m, c = '', end = '') => {
+    const th = String(c || '').trim();
+    return th || !end ? `<think>${th}${end ? '</think>\n' : ''}` : '';
+  });
+  t = t.replace(/<\|channel>response\s*\n?/gi, '').replace(/<channel\|>/gi, '');
+  // Blocks split across tags (one per round of reasoning) read as one.
+  return t.replace(/<\/think>\s*<think(?:\s[^>]*)?>/gi, '\n\n');
+}
+
 /** A reply as HTML: tool markup stripped, <think> blocks as collapsible
  *  "Thinking" sections (open while the model is still thinking). */
 export function render(text, { live = false } = {}) {
-  let t = stripTools(text);
+  let t = normalizeThink(stripTools(text));
   let html = '';
-  const re = /<think(?:\s+time="([\d.]+)")?>([\s\S]*?)(<\/think>|$)/i;
+  const re = /<think(?:\s+time="([\d.]+)")?(?:\s[^>]*)?>([\s\S]*?)(<\/think>|$)/i;
   let m;
   while ((m = re.exec(t))) {
     const before = t.slice(0, m.index);
@@ -173,5 +189,5 @@ export function render(text, { live = false } = {}) {
 
 /** Plain text of a reply for the copy button: no tool markup, no thinking. */
 export function plain(text) {
-  return stripTools(text).replace(/<think(?:\s[^>]*)?>[\s\S]*?(<\/think>|$)/gi, '').replace(/^[\s\S]*?<\/think>/i, '').trim();
+  return normalizeThink(stripTools(text)).replace(/<think(?:\s[^>]*)?>[\s\S]*?(<\/think>|$)/gi, '').replace(/^[\s\S]*?<\/think>/i, '').trim();
 }

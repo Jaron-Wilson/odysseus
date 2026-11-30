@@ -1070,6 +1070,31 @@ FUNCTION_TOOL_SCHEMAS = [
     {
         "type": "function",
         "function": {
+            "name": "my_location",
+            "description": (
+                "Where the user is, and how long it takes to drive somewhere. 'where' gives their "
+                "position; 'eta' gives the road time and distance to a place (no live traffic) and a "
+                "Google Maps directions link, which you can open on their phone with manage_devices "
+                "control open_url. The start is where they are now (the device they wrote from, else "
+                "their other devices, else their saved home address) unless 'from' says 'home' or an "
+                "address. Always tell the user the source and age the result gives, e.g. "
+                "'from your phone's location 3 min ago'. Use for 'how long to get to X', 'ETA to X', "
+                "'how far is X', 'where am I', 'directions to X'."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["where", "eta"], "description": "'eta' (with to) or 'where'."},
+                    "to": {"type": "string", "description": "For eta: the place or address to go to, as the user said it."},
+                    "from": {"type": "string", "description": "For eta: 'here' (default), 'home', or an address."},
+                },
+                "required": []
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "whats_new",
             "description": (
                 "The pull requests merged into Odysseus (this app), newest first. 'list' shows them "

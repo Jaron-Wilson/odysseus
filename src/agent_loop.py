@@ -530,6 +530,7 @@ If the user asks for a reminder/alarm before the event, pass `reminder_minutes` 
     "pipeline": "- ```pipeline``` — Run a multi-step AI pipeline. Args (JSON) with ordered steps, each specifying a model and prompt. Use for complex workflows.",
     "ui_control": "- ```ui_control``` — Control the UI: toggle tools on/off, OPEN PANELS, open email reply drafts, switch models, change themes. Commands: `toggle <name> on/off` (names: bash/shell, web/search, research, incognito, document_editor/documents), `open_panel <page>` (any page or tool: {pages}), `open_panel settings <what>` (opens Settings scrolled to that setting, e.g. `open_panel settings speech to text engine`), `open_email_reply <uid> <folder> <reply|reply-all|ai-reply>` (opens an email compose document, does NOT send), `set_mode agent/chat`, `switch_model <name>`, `set_theme <preset>`, `create_theme <name> <bg> <fg> <panel> <border> <accent>` (optional key=val for advanced colors AND background effects: bgPattern=<none|dots|synapse|rain|constellations|perlin-flow|petals|sparkles|embers>, bgEffectColor=#RRGGBB, bgEffectIntensity=<num>, bgEffectSize=<num>, frosted=true|false). \"open library\" / \"show gallery\" / \"open inbox\" / \"take me to devices\" / \"open the terminal\" all map to `open_panel <page>`. Built-in theme presets: dark, light, midnight, paper, cyberpunk, retrowave, forest, ocean, ume, copper, terminal, organs, lavender, gpt, claude, cute. For any other vibe/name, use create_theme.",
     "ask_user": "- ```ask_user``` — Ask the user a multiple-choice question when the task is genuinely ambiguous and the answer changes what you do next (pick an approach, confirm an assumption, choose a target). Args (JSON): {\"question\": \"...\", \"options\": [{\"label\": \"...\", \"description\": \"...\"?}, ...], \"multi\": false?}. 2-6 options. The user gets clickable buttons; calling this ENDS your turn and their choice comes back as your next message. Prefer sensible defaults — only ask when you truly can't proceed well without their input.",
+    "my_location": "- ```my_location```: Where the user is and drive times, read-only. {\"action\": \"eta\", \"to\": \"Liberty University Speakman lot\"} gives road time, distance and a Google Maps directions link from where they are now; add \"from\": \"home\" (or an address) for another start. {\"action\": \"where\"} gives their position. Always tell the user the source and age it reports (\"from your phone, 3 min ago\" or \"from your saved home address\"). To show the route on their phone, open the link with manage_devices control open_url.",
     "whats_new": "- ```whats_new```: The pull requests merged into Odysseus (this app), newest first, read-only. {\"action\": \"list\", \"query\": \"voice call\"} finds the PRs about something (omit query for the latest); {\"action\": \"get\", \"pr\": 127} gives one PR's description, files and whether the running server has it. Use for 'what changed with X', 'what's new', 'what was in PR #N', 'is that fix live yet'.",
     "chat_memory": "- ```chat_memory``` — This chat's \"Needs to know\": a short list of facts kept for this chat, which you see on every turn (like memory, but per chat). {\"action\": \"suggest\", \"text\": \"Waiting on Will to merge PR #3\"} proposes an item: the user is asked to add it or not, and it is kept only if they accept, so do not ask again in your reply. Suggest when something worth keeping comes up (the task, a decision, who or what you are waiting on, a branch or folder that matters), one fact per item. {\"action\": \"add\", \"text\": \"...\"} only when the user asked you to put something in Needs to know. {\"action\": \"remove\", \"id\": \"...\"} when an item is done or wrong. {\"action\": \"list\"}.",
     "branch_thread": "- ```branch_thread```: Branch this chat: the conversation so far is copied into a new thread of this chat that the user carries on separately; this chat stays as it is. Args (JSON): {\"title\": \"Try Postgres instead\"}. Use when the user says \"branch this out\", \"branch off\" or wants to try another direction without losing this one. Give the user the returned link and do not carry on the branched work here.",
@@ -1790,6 +1791,22 @@ def _append_tool_results(
         )
 
 
+# The most reasoning kept per round in round_texts (shown collapsed on reload).
+_MAX_ROUND_REASONING = 20000
+
+
+def _with_round_reasoning(text: str, reasoning: str, seconds: float = 0) -> str:
+    """A round's saved text with its streamed reasoning in front, as a
+    <think> block. Reasoning tokens ({delta, thinking: true}) are kept out of
+    the reply itself, so without this a reopened chat lost every round's
+    Thinking section (the live stream had shown it)."""
+    r = (reasoning or "").strip()
+    if not r or "<think" in (text or "").lower():
+        return text
+    attr = f' time="{max(seconds, 0.1):.1f}"' if seconds and seconds > 0 else ""
+    return f"<think{attr}>{r[:_MAX_ROUND_REASONING]}</think>\n\n{text}".rstrip()
+
+
 def _compute_final_metrics(
     messages: List[Dict],
     full_response: str,
@@ -3003,6 +3020,7 @@ async def stream_agent_loop(
     for round_num in range(1, max_rounds + 1):
         round_response = ""
         round_reasoning = ""  # reasoning_content deltas (DeepSeek-thinking, vLLM --reasoning-parser)
+        round_reasoning_span = [0.0, 0.0]  # its first and last token, for "Thought for Ns" on reload
         native_tool_calls = []  # populated if model uses function calling
         _round_images = []      # screenshots from this round's tools, for the model to see
         # Reset doc streaming state per round
@@ -3206,6 +3224,8 @@ async def stream_agent_loop(
                         # round_response unchanged.
                         if data.get("thinking"):
                             round_reasoning += data["delta"]
+                            round_reasoning_span[0] = round_reasoning_span[0] or time.time()
+                            round_reasoning_span[1] = time.time()
                         else:
                             round_response += data["delta"]
                             full_response += data["delta"]
@@ -3354,7 +3374,8 @@ async def stream_agent_loop(
         # persisted text either — otherwise it streams once and then disappears
         # on reload (#3222 follow-up).
         cleaned_round = strip_tool_blocks(round_response, skip_fenced=(_is_api_model and not used_native)).strip()
-        round_texts.append(cleaned_round)
+        round_texts.append(_with_round_reasoning(cleaned_round, round_reasoning,
+                                                 round_reasoning_span[1] - round_reasoning_span[0]))
 
         if not tool_blocks:
             # ── Completion verifier (mechanism 3a) ────────────────────

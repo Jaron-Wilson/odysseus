@@ -37,6 +37,7 @@ from routes.chat_helpers import (
     resolve_session_auth,
     build_chat_context,
     save_assistant_response,
+    reasoning_metadata,
     run_post_response_tasks,
     clean_thinking_for_save,
     stopped_response_for_save,
@@ -849,6 +850,7 @@ def setup_chat_routes(
                 "manage_memory",      # persistent memory store
                 "search_chats",       # past chat history
                 "manage_skills",      # skill presets tied to user
+                "my_location",        # where the user's devices are
             })
 
         # Enforce per-user privileges
@@ -872,6 +874,14 @@ def setup_chat_routes(
             if not _privs.get("can_use_agent", True):
                 _effective_mode = 'chat'
                 chat_mode = 'chat'
+        # The device this message came from (static/js/deviceLocation.js), so
+        # the agent's "from here" is that device's position (src/user_location.py).
+        if not incognito:
+            try:
+                from src import user_location
+                user_location.note_request_device(session, _user, form_data.get("device_id"))
+            except Exception as _e:
+                logger.debug("request device not noted: %s", _e)
         # Global admin disabled tools
         from src.settings import get_setting
         _global_disabled = get_setting("disabled_tools", [])
@@ -1090,6 +1100,11 @@ def setup_chat_routes(
                 yield f"data: {json.dumps({'type': 'compacted', 'context_length': ctx.context_length})}\n\n"
 
             full_response = ""
+            # Reasoning tokens ({delta, thinking: true}): never part of the
+            # saved reply, but kept in its metadata.thinking so the Thinking
+            # block is still there when the chat is opened again.
+            _reasoning = ""
+            _reasoning_span = [0.0, 0.0]    # first and last reasoning token, for "Thought for Ns"
             last_metrics = None
 
             # Configured fallback chain for the default chat model. Tried in
@@ -1203,6 +1218,10 @@ def setup_chat_routes(
                                     if not data.get("thinking"):
                                         full_response += data["delta"]
                                         _stream_set(session, partial=full_response)
+                                    else:
+                                        _reasoning += data["delta"]
+                                        _reasoning_span[0] = _reasoning_span[0] or time.time()
+                                        _reasoning_span[1] = time.time()
                                     yield chunk
                                 elif data.get("ui_event"):
                                     # UI events carry no "type" (the screen-control
@@ -1276,7 +1295,10 @@ def setup_chat_routes(
                                     used_memories=ctx.used_memories,
                                     do_research=effective_do_research,
                                     incognito=incognito,
-                                    extra_metadata={"auto": _auto_md} if _auto_md else None,
+                                    extra_metadata=reasoning_metadata(
+                                        _reasoning, last_metrics,
+                                        {"auto": _auto_md} if _auto_md else None,
+                                        seconds=_reasoning_span[1] - _reasoning_span[0]),
                                 )
                                 if _saved_id:
                                     yield f'data: {json.dumps({"type": "message_saved", "id": _saved_id})}\n\n'
@@ -1303,6 +1325,7 @@ def setup_chat_routes(
                                 "model": _actual_model or _answered_by or _requested_model,
                                 "requested_model": _requested_model,
                                 **({"auto": _auto_md} if _auto_md else {}),
+                                **(reasoning_metadata(_reasoning) or {}),
                             },
                         )
                         sess.add_message(ChatMessage("assistant", _stopped_content, metadata=_stopped_md))
@@ -1367,6 +1390,10 @@ def setup_chat_routes(
                                     if not data.get("thinking"):
                                         full_response += data["delta"]
                                         _stream_set(session, partial=full_response)
+                                    else:
+                                        _reasoning += data["delta"]
+                                        _reasoning_span[0] = _reasoning_span[0] or time.time()
+                                        _reasoning_span[1] = time.time()
                                     yield chunk
                                 elif data.get("type") == "web_sources":
                                     web_sources = data.get("data", [])
@@ -1426,7 +1453,10 @@ def setup_chat_routes(
                                     rag_sources=ctx.rag_sources,
                                     used_memories=ctx.used_memories,
                                     incognito=incognito,
-                                    extra_metadata={"auto": _auto_md} if _auto_md else None,
+                                    extra_metadata=reasoning_metadata(
+                                        _reasoning, last_metrics,
+                                        {"auto": _auto_md} if _auto_md else None,
+                                        seconds=_reasoning_span[1] - _reasoning_span[0]),
                                 )
                                 if _saved_id:
                                     yield f'data: {json.dumps({"type": "message_saved", "id": _saved_id})}\n\n'
@@ -1461,6 +1491,7 @@ def setup_chat_routes(
                                     "model": _actual_model or _answered_by or _requested_model,
                                     "requested_model": _requested_model,
                                     **({"auto": _auto_md} if _auto_md else {}),
+                                    **(reasoning_metadata(_reasoning) or {}),
                                 },
                             )
                             sess.add_message(ChatMessage("assistant", _stopped_content2, metadata=_stopped_md2))
