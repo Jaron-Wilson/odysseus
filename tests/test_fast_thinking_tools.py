@@ -82,6 +82,8 @@ def test_reasoning_metadata_saves_streamed_thinking():
     # An agent reply with tool calls keeps it per round (round_texts) instead.
     assert reasoning_metadata("hmm", {"tool_events": [{"tool": "bash"}]}) is None
     assert len(reasoning_metadata("x" * (MAX_SAVED_REASONING + 50))["thinking"]) == MAX_SAVED_REASONING
+    # How long it thought, for "Thought for Ns" when the chat is opened again.
+    assert reasoning_metadata("hmm", None, None, seconds=4.23) == {"thinking": "hmm", "thinking_time": "4.2"}
 
 
 def test_saved_reply_keeps_reasoning_out_of_the_text():
@@ -121,7 +123,8 @@ def test_agent_round_texts_keep_each_rounds_reasoning():
     # Text that already has its block is left alone.
     assert _with_round_reasoning("<think>a</think>Done.", "a") == "<think>a</think>Done."
     src = (ROOT / "src" / "agent_loop.py").read_text(encoding="utf-8")
-    assert "round_texts.append(_with_round_reasoning(cleaned_round, round_reasoning))" in src
+    assert _with_round_reasoning("Done.", "x", 3.04) == '<think time="3.0">x</think>\n\nDone.'
+    assert "round_texts.append(_with_round_reasoning(cleaned_round, round_reasoning," in src
 
 
 # ── In the browser ─────────────────────────────────────────────────────────

@@ -899,7 +899,7 @@ MAX_SAVED_REASONING = 60000
 
 
 def reasoning_metadata(reasoning: str, metrics: dict | None = None,
-                       extra: dict | None = None) -> dict | None:
+                       extra: dict | None = None, seconds: float = 0) -> dict | None:
     """`extra` plus the reply's streamed reasoning as `thinking`, for
     save_assistant_response(extra_metadata=...).
 
@@ -913,6 +913,8 @@ def reasoning_metadata(reasoning: str, metrics: dict | None = None,
     text = (reasoning or "").strip()
     if text and not (metrics or {}).get("tool_events"):
         md["thinking"] = text[:MAX_SAVED_REASONING]
+        if seconds and seconds > 0:
+            md["thinking_time"] = f"{max(seconds, 0.1):.1f}"
     return md or None
 
 

@@ -1095,6 +1095,7 @@ def setup_chat_routes(
             # saved reply, but kept in its metadata.thinking so the Thinking
             # block is still there when the chat is opened again.
             _reasoning = ""
+            _reasoning_span = [0.0, 0.0]    # first and last reasoning token, for "Thought for Ns"
             last_metrics = None
 
             # Configured fallback chain for the default chat model. Tried in
@@ -1210,6 +1211,8 @@ def setup_chat_routes(
                                         _stream_set(session, partial=full_response)
                                     else:
                                         _reasoning += data["delta"]
+                                        _reasoning_span[0] = _reasoning_span[0] or time.time()
+                                        _reasoning_span[1] = time.time()
                                     yield chunk
                                 elif data.get("ui_event"):
                                     # UI events carry no "type" (the screen-control
@@ -1285,7 +1288,8 @@ def setup_chat_routes(
                                     incognito=incognito,
                                     extra_metadata=reasoning_metadata(
                                         _reasoning, last_metrics,
-                                        {"auto": _auto_md} if _auto_md else None),
+                                        {"auto": _auto_md} if _auto_md else None,
+                                        seconds=_reasoning_span[1] - _reasoning_span[0]),
                                 )
                                 if _saved_id:
                                     yield f'data: {json.dumps({"type": "message_saved", "id": _saved_id})}\n\n'
@@ -1379,6 +1383,8 @@ def setup_chat_routes(
                                         _stream_set(session, partial=full_response)
                                     else:
                                         _reasoning += data["delta"]
+                                        _reasoning_span[0] = _reasoning_span[0] or time.time()
+                                        _reasoning_span[1] = time.time()
                                     yield chunk
                                 elif data.get("type") == "web_sources":
                                     web_sources = data.get("data", [])
@@ -1440,7 +1446,8 @@ def setup_chat_routes(
                                     incognito=incognito,
                                     extra_metadata=reasoning_metadata(
                                         _reasoning, last_metrics,
-                                        {"auto": _auto_md} if _auto_md else None),
+                                        {"auto": _auto_md} if _auto_md else None,
+                                        seconds=_reasoning_span[1] - _reasoning_span[0]),
                                 )
                                 if _saved_id:
                                     yield f'data: {json.dumps({"type": "message_saved", "id": _saved_id})}\n\n'
