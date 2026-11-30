@@ -427,6 +427,13 @@ if AUTH_ENABLED:
                         if set(matched_scopes) == {"overlay"} and not path.startswith("/api/overlay/"):
                             return JSONResponse(status_code=403,
                                                 content={"error": "This token only works for the overlay"})
+                        # Likewise a token scoped only "location" (the car's
+                        # logging app reporting where the car is) may only
+                        # post or forget its own position at /api/location.
+                        if set(matched_scopes) == {"location"} and not (
+                                path == "/api/location" or path.startswith("/api/location/")):
+                            return JSONResponse(status_code=403,
+                                                content={"error": "This token only works for /api/location"})
                         request.state.current_user = "api"
                         request.state.api_token = True
                         request.state.api_token_id = matched_id
