@@ -18,6 +18,7 @@ import { render, plain, esc } from './md.js';
 import * as Mods from './mods.js';
 import * as Cards from './cards.js';
 import { parseHash } from '../modLinksCore.js';
+import * as Loc from '../deviceLocation.js';
 
 const $ = (id) => document.getElementById(id);
 const app = $('app');
@@ -573,6 +574,7 @@ async function send(text, { retry = false } = {}) {
   const out = await runStream(sid, view, (signal) => chatStream({
     message: text, session: sid, mode: S.tools ? 'agent' : 'chat',
     ...(S.tools ? agentToolFlags() : {}),
+    ...Loc.fields(),
   }, signal));
   if (out === 'queued') return;
   if (view.raw) S.hist.push({ role: 'assistant', content: view.raw });
@@ -801,6 +803,22 @@ function wire() {
     tb.setAttribute('aria-pressed', String(S.tools));
     localStorage.setItem('fast-tools', S.tools ? '1' : '0');
   });
+  // This device's location, opt-in (../deviceLocation.js): for "how long from here".
+  const lb = $('loc-btn');
+  const drawLoc = () => {
+    lb.setAttribute('aria-pressed', String(Loc.isOn()));
+    lb.querySelector('span').textContent = Loc.isOn() ? 'Location on' : 'Location off';
+    lb.title = Loc.status();
+  };
+  lb.addEventListener('click', async () => {
+    const want = !Loc.isOn();
+    const on = await Loc.setOn(want);
+    drawLoc();
+    if (want && !on) toast(Loc.status(), 3000);
+    else toast(on ? "Sharing this device's location (only the newest position is kept)" : "Stopped sharing; this device's position was deleted", 2500);
+  });
+  Loc.onChange(drawLoc);
+  drawLoc();
   $('new-chat').addEventListener('click', newChat);
   $('search').addEventListener('input', drawChats);
   $('side').addEventListener('click', (e) => { if (e.target.closest('a.item')) closeSide(); });

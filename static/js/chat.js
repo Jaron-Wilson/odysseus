@@ -26,6 +26,7 @@ import createResearchSynapse from './researchSynapse.js';
 import { createStreamRenderer } from './streamingRenderer.js';
 import { wireArrowUpRecall, getLastUserMessageFromChatHistory } from './composerArrowUpRecall.js';
 import notifyDone from './notifyDone.js';
+import * as deviceLocation from './deviceLocation.js';
 import './chatNotes.js';
 import './chatSkipOffscreen.js';
 import './buildBadge.js';
@@ -1404,6 +1405,8 @@ import './chatThreads.js';
       const fd = new FormData();
       fd.append('message', _finalMsgWithInject);
       fd.append('session', streamSessionId);
+      // Which device this is, so "from here" starts at its shared location (deviceLocation.js).
+      try { fd.append('device_id', deviceLocation.deviceId()); } catch (_) { /* storage off */ }
       // Ctrl+Enter: stop the reply and send this now. Anything else sent while
       // a reply runs is queued by the server behind it.
       if (_interruptNext) { fd.append('interrupt', '1'); _interruptNext = false; }

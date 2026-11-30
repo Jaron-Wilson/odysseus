@@ -850,6 +850,7 @@ def setup_chat_routes(
                 "manage_memory",      # persistent memory store
                 "search_chats",       # past chat history
                 "manage_skills",      # skill presets tied to user
+                "my_location",        # where the user's devices are
             })
 
         # Enforce per-user privileges
@@ -873,6 +874,14 @@ def setup_chat_routes(
             if not _privs.get("can_use_agent", True):
                 _effective_mode = 'chat'
                 chat_mode = 'chat'
+        # The device this message came from (static/js/deviceLocation.js), so
+        # the agent's "from here" is that device's position (src/user_location.py).
+        if not incognito:
+            try:
+                from src import user_location
+                user_location.note_request_device(session, _user, form_data.get("device_id"))
+            except Exception as _e:
+                logger.debug("request device not noted: %s", _e)
         # Global admin disabled tools
         from src.settings import get_setting
         _global_disabled = get_setting("disabled_tools", [])
