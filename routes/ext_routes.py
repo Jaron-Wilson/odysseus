@@ -5,7 +5,9 @@
     POST  /api/ext/sessions                 {title, instructions?} -> {id, title}
     PATCH /api/ext/sessions/{id}            {title?, instructions?}
     GET   /api/ext/sessions/{id}/messages   [{role, text, thinking?, ts}]
-    POST  /api/ext/ask                      one turn, as server-sent events
+    POST  /api/ext/ask                      one turn, as server-sent events; body
+                                            {session_id, message, mode?, model?, image?,
+                                             page?, pages?: [page], files?: [{name, mime, data}]}
 
 The panel calls with an API token scoped "ext" (Admin > System > API Tokens);
 a token with only that scope reaches /api/ext/* and nothing else (app.py, via
@@ -17,9 +19,15 @@ A turn is the web app's own: /api/ext/ask runs the /api/chat_stream handler for
 the token's owner, so modes, tools, privileges, approvals, attachments and
 saving are exactly the web app's. What the panel adds goes in for that turn
 only and is not saved in the chat: the page it is on (a Google Doc read
-through the Google add-on when it can, else the page text and selection), as
-untrusted context, and a screenshot, saved as an upload like an attached
-image. A chat's `instructions` are pinned to its system prompt on every turn,
+through the Google add-on when it can; a GitHub file, folder, PR or issue
+read through the GitHub API with the server's login, for an admin only, so
+private repos work (src/github_read.py; an image file goes in as an
+attached image); else the page text and selection), as untrusted context,
+and a screenshot, saved as an upload like an attached image. Several shared
+tabs (`pages`) are each read the same way and share PAGES_CHARS; attached
+`files` (at most MAX_FILES, MAX_FILE_BYTES each, nothing executable) are
+saved through the same upload path, so they are attached like files sent
+from the web app. A chat's `instructions` are pinned to its system prompt on every turn,
 from any page (src/chat_prefs.py).
 
 Private chats (src/private_chats.py) are left out: never listed, never read,
@@ -32,6 +40,7 @@ import binascii
 import io
 import json
 import logging
+import os
 import re
 from datetime import timezone
 from typing import Any, AsyncIterator, Dict, List, Optional
@@ -54,8 +63,13 @@ PAGE_CHARS = 60000         # page.text, at most
 SELECTION_CHARS = 20000
 DOC_STEP = 11000           # per google_doc_read call (core caps a mod tool's output at 12000)
 MAX_IMAGE_BYTES = 10 * 1024 * 1024
+PAGES_CHARS = 120000       # all shared tabs together, about
+MAX_PAGES = 20
+MAX_FILES = 5
+MAX_FILE_BYTES = 20 * 1024 * 1024
 GOOGLE_MOD = "google"
 DOC_TOOL = "google_doc_read"
+GITHUB_TOOL = "github_read"
 HIDDEN_NAMES = {"Nobody", "Incognito"}
 DOC_ID_RE = re.compile(r"^[A-Za-z0-9_-]{10,200}$")
 THINK_RE = re.compile(r"<(think|thinking|thought)(?:\s[^>]*)?>([\s\S]*?)(?:</\1>|$)", re.IGNORECASE)
@@ -242,17 +256,39 @@ async def fetch_google_doc(owner: str, doc_id: str, session_id: str) -> Optional
     return {"title": title, "text": "".join(chunks)[:DOC_CHARS], "trimmed": more, "total": total}
 
 
-def page_context(page: Dict[str, Any], doc: Optional[Dict[str, Any]]) -> Optional[str]:
+def github_allowed(request: Request, owner: str) -> bool:
+    """Whether the panel may read GitHub with the server's login for
+    `owner`: an admin (the instance owner) only."""
+    return _is_admin(request, owner)
+
+
+async def fetch_github(url: str) -> Optional[Dict[str, Any]]:
+    """The GitHub content `url` shows, read-only through the API with the
+    server's token (src/github_read.py): None when it is not a GitHub URL
+    this reads, {"ok": False, "error"} when GitHub said no."""
+    from src import github_read
+    if not github_read.is_github_url(url):
+        return None
+    return await asyncio.to_thread(github_read.safe_read_url, url)
+
+
+INTRO_ONE = "The user is asking from the Ask Odysseus browser side panel, about the page they have open."
+
+
+def page_context(page: Dict[str, Any], doc: Optional[Dict[str, Any]],
+                 gh: Optional[Dict[str, Any]] = None, intro: str = INTRO_ONE) -> Optional[str]:
     """What the model is told about the page the panel is on: the Google
-    Doc's text when it was read, else the page text and selection, each
-    trimmed with a note saying so."""
+    Doc's text when it was read, the GitHub content when it was read, else
+    the page text and selection, each trimmed with a note saying so.
+    `intro` is the first line ("" for none, as one of several tabs)."""
     if not isinstance(page, dict):
         return None
     url = str(page.get("url") or "")[:2000]
     title = str(page.get("title") or "")[:500]
     selection = str(page.get("selection") or "")
     text = str(page.get("text") or "")
-    lines = ["The user is asking from the Ask Odysseus browser side panel, about the page they have open."]
+    lines = [intro] if intro else []
+    base = len(lines)
     if url:
         lines.append(f"URL: {url}")
     if title:
@@ -269,14 +305,135 @@ def page_context(page: Dict[str, Any], doc: Optional[Dict[str, Any]]) -> Optiona
                     f"{doc.get('total') or 'more'} characters are included.]")
         name = f" \"{doc['title']}\"" if doc.get("title") else ""
         lines.append(f"\nGoogle Doc{name} text (read from Google Docs):\n{doc.get('text') or '(empty)'}{note}")
+    elif gh is not None and gh.get("ok"):
+        from src import github_read
+        lines.append("\nRead from the GitHub API with the server's GitHub login (private repos included):\n"
+                     + github_read.describe(gh))
     elif text.strip():
         body = text[:PAGE_CHARS]
         note = (f"\n[Page text trimmed: only the first {PAGE_CHARS} of {len(text)} characters are included.]"
                 if len(text) > PAGE_CHARS else "")
         lines.append(f"\nPage text:\n{body}{note}")
-    if len(lines) == 1:
+    if gh is not None and not gh.get("ok") and gh.get("error"):
+        lines.append(f"\n[Reading this from GitHub failed: {gh['error']}]")
+    if len(lines) == base:
         return None
     return "\n".join(lines)
+
+
+def _clip(text: str, budget: int) -> str:
+    if len(text) <= budget:
+        return text
+    return (text[:budget] + f"\n[This tab's context trimmed: only the first {budget} of "
+            f"{len(text)} characters are included, to keep all shared tabs within {PAGES_CHARS}.]")
+
+
+def pages_context(parts: List[tuple]) -> Optional[str]:
+    """The context for the tabs the panel shares: `parts` is
+    [(page, doc, gh)]. One tab reads as before; several get a header each
+    and share PAGES_CHARS between them."""
+    parts = [p for p in parts if isinstance(p[0], dict)]
+    if not parts:
+        return None
+    if len(parts) == 1:
+        return page_context(*parts[0])
+    n = len(parts)
+    budget = max(4000, PAGES_CHARS // n)
+    blocks = [f"The user is asking from the Ask Odysseus browser side panel and shared {n} browser tabs. "
+              f"Each tab's content follows under its own header."]
+    for i, (page, doc, gh) in enumerate(parts, 1):
+        body = page_context(page, doc, gh, intro="") or "(nothing could be read from this tab)"
+        blocks.append(f"\n===== Shared tab {i} of {n} =====\n{_clip(body, budget)}")
+    return "\n".join(blocks)
+
+
+def norm_pages(body: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """`page` and `pages` as one list: `page` first unless `pages` already
+    has its URL, at most MAX_PAGES."""
+    page = body.get("page")
+    pages = body.get("pages")
+    if page is not None and not isinstance(page, dict):
+        raise HTTPException(400, "page must be an object")
+    if pages is None:
+        pages = []
+    if not isinstance(pages, list) or not all(isinstance(p, dict) for p in pages):
+        raise HTTPException(400, "pages must be a list of objects")
+    if len(pages) > MAX_PAGES:
+        raise HTTPException(400, f"at most {MAX_PAGES} pages")
+    out = list(pages)
+    if page:
+        url = str(page.get("url") or "").strip()
+        if not url or not any(str(p.get("url") or "").strip() == url for p in pages):
+            out.insert(0, page)
+    return out[:MAX_PAGES]
+
+
+# Files the panel attaches (POST /api/ext/ask `files`): what the web app's
+# upload takes, minus anything that runs.
+FILE_MIMES = {
+    "application/pdf", "application/json", "application/xml", "application/rtf",
+    "application/msword", "application/vnd.ms-excel", "application/vnd.ms-powerpoint",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    "application/vnd.oasis.opendocument.text", "application/vnd.oasis.opendocument.spreadsheet",
+    "application/epub+zip", "application/zip",
+    "image/png", "image/jpeg", "image/webp", "image/gif", "image/heic", "image/bmp",
+    "audio/mpeg", "audio/wav", "audio/x-wav", "audio/mp4", "audio/ogg", "audio/webm",
+    "video/mp4", "video/webm", "video/quicktime",
+}
+BAD_EXTENSIONS = {
+    "exe", "dll", "bat", "cmd", "com", "msi", "msp", "scr", "pif", "cpl", "vbs", "vbe", "js", "jse",
+    "wsf", "wsh", "ps1", "psm1", "sh", "bash", "zsh", "csh", "ksh", "jar", "apk", "app", "dmg", "pkg",
+    "deb", "rpm", "run", "bin", "elf", "so", "dylib", "lnk", "reg", "hta", "jsp", "asp", "aspx",
+    "php", "py", "pyc", "pl", "rb", "appimage", "action", "command", "workflow", "gadget", "msc",
+}
+_EXEC_MAGIC = (b"MZ", b"\x7fELF", b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe", b"\xfe\xed\xfa\xce",
+               b"\xfe\xed\xfa\xcf", b"\xca\xfe\xba\xbe", b"#!")
+_DATA_URL_RE = re.compile(r"^data:([A-Za-z0-9.+-]+/[A-Za-z0-9.+-]+)((?:;[A-Za-z0-9=._+-]+)*);base64,(.*)$", re.DOTALL)
+
+
+def decode_files(files: Any) -> List[tuple]:
+    """[(bytes, mime, name)] of the panel's `files`, checked: at most
+    MAX_FILES, each at most MAX_FILE_BYTES (413), a known document, image,
+    audio or video type, nothing executable (400)."""
+    if files is None:
+        return []
+    if not isinstance(files, list) or not all(isinstance(f, dict) for f in files):
+        raise HTTPException(400, "files must be a list of {name, mime, data}")
+    if len(files) > MAX_FILES:
+        raise HTTPException(400, f"at most {MAX_FILES} files")
+    out = []
+    for f in files:
+        name = os.path.basename(str(f.get("name") or "").replace("\\", "/")).strip()[:200]
+        if not name:
+            raise HTTPException(400, "each file needs a name")
+        m = _DATA_URL_RE.match(str(f.get("data") or ""))
+        if not m:
+            raise HTTPException(400, f"{name}: data must be a data:<mime>;base64 URL")
+        mime = str(f.get("mime") or m.group(1)).lower().strip()
+        if mime != m.group(1).lower():
+            raise HTTPException(400, f"{name}: mime does not match the data URL")
+        ext = name.rsplit(".", 1)[-1].lower() if "." in name else ""
+        if ext in BAD_EXTENSIONS:
+            raise HTTPException(400, f"{name}: executable or script files are not accepted")
+        if not (mime.startswith("text/") or mime in FILE_MIMES) or mime in ("text/javascript", "text/x-shellscript",
+                                                                           "text/x-python", "text/html"):
+            raise HTTPException(400, f"{name}: file type {mime} is not accepted")
+        if len(m.group(3)) > (MAX_FILE_BYTES * 4) // 3 + 8:
+            raise HTTPException(413, f"{name}: larger than {MAX_FILE_BYTES // (1024 * 1024)} MB")
+        try:
+            raw = base64.b64decode(m.group(3), validate=False)
+        except (binascii.Error, ValueError):
+            raise HTTPException(400, f"{name}: not valid base64")
+        if not raw:
+            raise HTTPException(400, f"{name}: empty")
+        if len(raw) > MAX_FILE_BYTES:
+            raise HTTPException(413, f"{name}: larger than {MAX_FILE_BYTES // (1024 * 1024)} MB")
+        if raw.startswith(_EXEC_MAGIC):
+            raise HTTPException(400, f"{name}: executable or script files are not accepted")
+        out.append((raw, mime, name))
+    return out
 
 
 def decode_image(data_url: str) -> tuple:
@@ -583,6 +740,11 @@ def setup_ext_routes(upload_handler=None) -> APIRouter:
         if mode not in ("agent", "chat"):
             raise HTTPException(400, 'mode must be "agent" or "chat"')
         sess = _chat(owner, sid)
+        pages = norm_pages(body)
+        files = decode_files(body.get("files"))
+        image = decode_image(body["image"]) if body.get("image") else None
+        if (files or image) and upload_handler is None:
+            raise HTTPException(503, "Uploads are not available")
 
         want = str(body.get("model") or "").strip()
         if want and want != getattr(sess, "model", ""):
@@ -597,20 +759,24 @@ def setup_ext_routes(upload_handler=None) -> APIRouter:
             except HTTPException:
                 raise HTTPException(409, "That model's endpoint is not available")
 
-        att_ids: List[str] = []
-        if body.get("image"):
-            raw, mime, ext = decode_image(body["image"])
-            if upload_handler is None:
-                raise HTTPException(503, "Uploads are not available")
+        client_ip = request.client.host if request.client else "ext"
+
+        async def save(raw: bytes, mime: str, name: str) -> str:
+            """Save as the web app's upload does, attached to this turn."""
             from starlette.datastructures import Headers, UploadFile
-            up = UploadFile(io.BytesIO(raw), size=len(raw), filename=f"screenshot.{ext}",
+            up = UploadFile(io.BytesIO(raw), size=len(raw), filename=name,
                             headers=Headers({"content-type": mime}))
-            client_ip = request.client.host if request.client else "ext"
             meta = await asyncio.to_thread(upload_handler.save_upload, up, client_ip,
                                            owner=_scope(owner), session_id=sid)
-            att_ids.append(meta["id"])
+            return meta["id"]
 
-        page = body.get("page") if isinstance(body.get("page"), dict) else None
+        att_ids: List[str] = []
+        if image:
+            raw, mime, ext = image
+            att_ids.append(await save(raw, mime, f"screenshot.{ext}"))
+        for raw, mime, name in files:
+            att_ids.append(await save(raw, mime, name))
+
         from routes.chat_routes import _public_base
         base = (_public_base(request) or "").rstrip("/")
         chat_url = f"{base}/#{sid}" if base.startswith(("http://", "https://")) else ""
@@ -624,13 +790,29 @@ def setup_ext_routes(upload_handler=None) -> APIRouter:
 
         async def gen():
             try:
-                doc = None
-                doc_id = str((page or {}).get("doc_id") or "").strip()
-                if doc_id:
-                    yield _sse({"type": "tool", "name": DOC_TOOL, "status": "start"})
-                    doc = await fetch_google_doc(owner, doc_id, sid)
-                    yield _sse({"type": "tool", "name": DOC_TOOL, "status": "done"})
-                ctx_text = page_context(page, doc) if page else None
+                parts = []
+                for page in pages:
+                    doc = None
+                    doc_id = str(page.get("doc_id") or "").strip()
+                    if doc_id:
+                        yield _sse({"type": "tool", "name": DOC_TOOL, "status": "start"})
+                        doc = await fetch_google_doc(owner, doc_id, sid)
+                        yield _sse({"type": "tool", "name": DOC_TOOL, "status": "done"})
+                    gh = None
+                    page_url = str(page.get("url") or "").strip()
+                    if doc is None and page_url and github_allowed(request, owner):
+                        from src import github_read
+                        if github_read.is_github_url(page_url):
+                            yield _sse({"type": "tool", "name": GITHUB_TOOL, "status": "start"})
+                            gh = await fetch_github(page_url)
+                            yield _sse({"type": "tool", "name": GITHUB_TOOL, "status": "done"})
+                            img = (gh or {}).get("image") if (gh or {}).get("ok") else None
+                            if img and upload_handler is not None:
+                                att_ids.append(await save(img["bytes"], img["mime"],
+                                                          img["name"][:120] or "github-image"))
+                                form["attachments"] = json.dumps(att_ids)
+                    parts.append((page, doc, gh))
+                ctx_text = pages_context(parts)
                 turn_context = []
                 if ctx_text:
                     from src.prompt_security import untrusted_context_message
