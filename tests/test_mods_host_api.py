@@ -256,8 +256,9 @@ def test_speech_round_trip(api, monkeypatch):
             return "heard" if audio.startswith(b"RIFF") else None
 
     class TTS:
-        def synthesize(self, text, use_cache=True, response_format="mp3"):
+        def synthesize(self, text, use_cache=True, response_format="mp3", app=None):
             assert response_format == "wav"
+            assert app == "mods"            # the Phone & Messages add-on speaks as "phone"
             return b"RIFF" + text.encode()
     import services.stt as stt
     import services.tts as tts

@@ -114,12 +114,34 @@ class TTSService:
             "tts_kokoro_model": saved.get("tts_kokoro_model", ""),
         }
 
+    def _settings_for(self, app: Optional[str] = None) -> dict:
+        """The TTS settings for `app` ("calls", "phone", "chat", "ext",
+        "mods"; services/tts/app_voices.py): that app's own voice choice
+        replaces the main provider and voice. Without one (or without an
+        app) the main voice speaks."""
+        out = self._load_settings()
+        if not app:
+            return out
+        from services.tts import app_voices
+        choice = app_voices.choice_for(app)
+        if choice and out.get("tts_enabled") is not False:
+            provider = LEGACY_PROVIDERS.get(choice["provider"], choice["provider"])
+            out = dict(out)
+            if provider != out["tts_provider"]:
+                out["tts_model"] = "tts-1"
+            out.update(tts_provider=provider,
+                       tts_voice=choice["voice"] or ("alloy" if provider.startswith("endpoint:") else ""),
+                       app=app)
+        return out
+
     def _kokoro_model(self, settings: dict) -> str:
         return resolve_model(settings.get("tts_kokoro_model", ""))
 
     @property
     def available(self) -> bool:
-        settings = self._load_settings()
+        return self._available(self._load_settings())
+
+    def _available(self, settings: dict) -> bool:
         if settings.get("tts_enabled") is False:
             return False
         provider = settings["tts_provider"]
@@ -323,9 +345,9 @@ class TTSService:
             self._kokoro = KokoroEngine()
         return self._kokoro
 
-    def warm(self) -> bool:
+    def warm(self, app: Optional[str] = None) -> bool:
         """Load the Kokoro model in the background when it is the provider."""
-        settings = self._load_settings()
+        settings = self._settings_for(app)
         if settings.get("tts_enabled") is False or settings["tts_provider"] != "local":
             return False
         return self._get_kokoro().warm(self._kokoro_model(settings))
@@ -402,7 +424,7 @@ class TTSService:
     def synthesize_checked(self, text: str, use_cache: bool = True, voice: Optional[str] = None,
                            speed: Optional[float] = None, response_format: str = "mp3",
                            provider: Optional[str] = None, model: Optional[str] = None,
-                           allow_fallback: bool = True) -> bytes:
+                           allow_fallback: bool = True, app: Optional[str] = None) -> bytes:
         """Audio for `text` with the configured provider. `voice` and `speed`
         override the saved ones (the Settings preview). `response_format` is
         what an API engine is asked for: MP3 for the browser, WAV for a phone
@@ -412,8 +434,11 @@ class TTSService:
         `provider` (and `model`, for an endpoint) speak with that provider for this call instead of the saved one
         (the OpenAI gateway's tts:<name> models). The saved voice and model belong to the saved provider, so
         they only carry over when it is the same one. The "off" switch still applies. `allow_fallback=False` makes a
-        paused add-on raise (409) instead of speaking with Kokoro. The app never passes any of these."""
-        settings = self._load_settings()
+        paused add-on raise (409) instead of speaking with Kokoro. The app never passes any of these.
+
+        `app` names who is speaking ("calls", "chat", "phone", "ext", "mods"): its own voice choice
+        (services/tts/app_voices.py) replaces the main provider and voice; without one the main voice speaks."""
+        settings = self._settings_for(app)
         if provider and provider != settings["tts_provider"]:
             settings = dict(settings, tts_provider=provider, tts_voice="alloy" if provider.startswith("endpoint:") else "",
                             tts_model=model or "tts-1")
@@ -510,9 +535,10 @@ class TTSService:
         """The add-on hand-over that applied to the last synthesis, if any."""
         return self._fallback
 
-    def synthesize(self, text: str, use_cache: bool = True, response_format: str = "mp3") -> Optional[bytes]:
+    def synthesize(self, text: str, use_cache: bool = True, response_format: str = "mp3",
+                   app: Optional[str] = None) -> Optional[bytes]:
         try:
-            return self.synthesize_checked(text, use_cache=use_cache, response_format=response_format)
+            return self.synthesize_checked(text, use_cache=use_cache, response_format=response_format, app=app)
         except TTSError as e:
             logger.warning("TTS: %s", e.message)
             return None
@@ -557,15 +583,17 @@ class TTSService:
             "voice": resolve_voice(settings["tts_voice"]),
         }], "models_dir": str(models_dir()), "cpu_threads": cpu_threads(), "vnni": cpu_has_vnni()}
 
-    def get_stats(self) -> Dict[str, Any]:
-        settings = self._load_settings()
+    def get_stats(self, app: Optional[str] = None) -> Dict[str, Any]:
+        """What speaks; with `app`, what speaks for that app (its own voice
+        choice, else the main voice; "app_voice" says which)."""
+        settings = self._settings_for(app)
         provider = settings["tts_provider"]
         tts_enabled = settings.get("tts_enabled", True)
 
         cache_files = list(self.cache_dir.glob("*.wav")) + list(self.cache_dir.glob("*.mp3"))
         cache_size = sum(f.stat().st_size for f in cache_files)
 
-        is_available = self.available and tts_enabled
+        is_available = self._available(settings) and tts_enabled
         stats = {
             "available": is_available,
             "ready": is_available,
@@ -578,6 +606,9 @@ class TTSService:
             "cache_entries": len(cache_files),
             "cache_size_mb": round(cache_size / (1024 * 1024), 2),
         }
+        if app:
+            stats["app"] = app
+            stats["app_voice"] = bool(settings.get("app"))
 
         if provider == "local":
             k = self._get_kokoro()

@@ -372,6 +372,15 @@ class STTService:
             return text
         raise STTError(f"Unknown speech to text provider: {provider}", 400)
 
+    def transcribe_on_device(self, audio_bytes: bytes, engine: str = "parakeet") -> str:
+        """Transcribe on this machine with `engine` (Parakeet by default, the
+        engine a phone call through the Phone & Messages add-on uses here),
+        whatever "Hears with" is set to: never an API. Uses the saved model
+        and language for that engine. Raises STTError."""
+        if engine not in ENGINES:
+            raise STTError(f"Unknown local speech to text engine: {engine}", 400)
+        return self._transcribe_engine(engine, audio_bytes, self._load_settings())
+
     def transcribe(self, audio_bytes: bytes) -> Optional[str]:
         try:
             return self.transcribe_checked(audio_bytes)

@@ -851,6 +851,10 @@ from routes.stt_routes import setup_stt_routes
 app.include_router(setup_stt_routes(stt_service))
 logger.info("STT service initialized (provider managed via settings)")
 
+# Ask Odysseus side panel: voices, read aloud and local speech to text
+from routes.ext_voice_routes import setup_ext_voice_routes
+app.include_router(setup_ext_voice_routes(tts_service, stt_service))
+
 # Documents (artifacts/canvas)
 from routes.document_routes import setup_document_routes
 document_router = setup_document_routes(session_manager, upload_handler)

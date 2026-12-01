@@ -560,15 +560,18 @@ def setup_host_routes(router: APIRouter) -> None:
 
     @router.post(P + "/speech/synthesize")
     async def v1_synthesize(request: Request):
-        """{text}: the speech as audio/wav, or 502."""
-        _mod(request, "speech")
+        """{text}: the speech as audio/wav, or 502. The Phone & Messages add-on
+        speaks with the "phone" app voice, any other add-on with "mods"
+        (services/tts/app_voices.py); without a choice, the main voice."""
+        e = _mod(request, "speech")
         body = await _body(request)
         text = str(body.get("text") or "").strip()
         if not text or len(text) > MAX_SPEAK:
             raise HTTPException(400, f"text must be 1 to {MAX_SPEAK} characters")
         from services.tts import get_tts_service
         try:
-            wav = await asyncio.to_thread(get_tts_service().synthesize, text, True, "wav")
+            app = "phone" if e.get("id") == "phone" else "mods"
+            wav = await asyncio.to_thread(get_tts_service().synthesize, text, True, "wav", app)
         except Exception as ex:
             raise HTTPException(502, f"Text to speech failed: {type(ex).__name__}")
         if not wav:

@@ -55,6 +55,10 @@ DEFAULT_SETTINGS = {
     "tts_kokoro_model": "",
     # Add-on voices ("mod:<id>", like the ElevenLabs add-on) keep their own
     # key and settings in the add-on (services/tts/tts_service.py).
+    # A voice per app ("calls", "phone", "chat", "ext", "mods"): {app:
+    # {"provider": "local"|"mod:<id>"|"endpoint:<id>", "voice": "..."}}. An
+    # app left out speaks with the main voice above (services/tts/app_voices.py).
+    "tts_app_voices": {},
     # Turns spoken in a call (the in-app voice call, a phone call to the agent
     # line) answer without a reasoning pass unless this is on: the pass was
     # most of the wait before the first spoken word (src/call_turns.py).

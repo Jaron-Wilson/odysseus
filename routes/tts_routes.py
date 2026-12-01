@@ -23,12 +23,19 @@ PREVIEW_TEXT = "Hi, I'm your assistant. This is how I sound when I read a reply 
 class TTSRequest(BaseModel):
     text: str
     format: str = "audio"  # "audio" or "base64"
+    # Who is speaking ("calls", "chat" ...): that app's own voice, if it has
+    # one (services/tts/app_voices.py); else the main voice.
+    app: Optional[str] = None
 
 
 class PreviewRequest(BaseModel):
     voice: Optional[str] = None
     speed: Optional[float] = None
     text: Optional[str] = None
+    # Only "local" here (a Kokoro voice for an app, in Settings > Voices per
+    # app). ElevenLabs voices preview from their recorded sample instead, so
+    # listening costs no credits.
+    provider: Optional[str] = None
 
 
 def _tts_error(e: TTSError) -> HTTPException:
@@ -65,16 +72,17 @@ def setup_tts_routes(tts_service):
     router = APIRouter(prefix="/api/tts", tags=["tts"])
 
     @router.get("/stats")
-    async def get_tts_stats(warm: bool = True):
+    async def get_tts_stats(warm: bool = True, app: str = ""):
         """Provider, model, voice, speed, loaded, device and last latency.
         Also starts loading the local Kokoro model in the background, so a
-        voice call that checks this on start speaks its first sentence sooner."""
+        voice call that checks this on start speaks its first sentence sooner.
+        With `app`, what speaks for that app (its own voice, else the main one)."""
         try:
             # An add-on voice's status is a (cached) call to the add-on.
-            stats = await run_in_threadpool(tts_service.get_stats)
+            stats = await run_in_threadpool(lambda: tts_service.get_stats(app=app or None))
             if warm and hasattr(tts_service, "warm") and stats.get("available") and stats.get("engine") == "kokoro" \
                     and not stats.get("model_loaded"):
-                stats["loading"] = tts_service.warm() or stats.get("loading", False)
+                stats["loading"] = tts_service.warm(app=app or None) or stats.get("loading", False)
             return stats
         except Exception as e:
             logger.error(f"Failed to get TTS stats: {e}")
@@ -108,7 +116,8 @@ def setup_tts_routes(tts_service):
         request, so it can play the first while the next is made."""
         try:
             # Synthesis and model loading block: keep them off the event loop.
-            audio_data = await run_in_threadpool(tts_service.synthesize_checked, request.text)
+            audio_data = await run_in_threadpool(
+                lambda: tts_service.synthesize_checked(request.text, app=request.app or None))
         except TTSError as e:
             raise _tts_error(e)
         except Exception as e:
@@ -127,9 +136,13 @@ def setup_tts_routes(tts_service):
         """A short sample in `voice` at `speed` (the Settings preview button),
         without saving either."""
         text = (request.text or PREVIEW_TEXT)[:300]
+        if request.provider and request.provider != "local":
+            raise HTTPException(status_code=400, detail={
+                "message": "Only a local voice previews here; an add-on voice plays its recorded sample."})
         try:
             audio_data = await run_in_threadpool(
-                lambda: tts_service.synthesize_checked(text, voice=request.voice or None, speed=request.speed))
+                lambda: tts_service.synthesize_checked(text, voice=request.voice or None, speed=request.speed,
+                                                       provider=request.provider or None))
         except TTSError as e:
             raise _tts_error(e)
         return _audio_response(audio_data, _fallback_headers(tts_service))
@@ -146,6 +159,36 @@ def setup_tts_routes(tts_service):
         except TTSError as e:
             raise _tts_error(e)
         return {"voices": voices}
+
+    # ── Voices per app (services/tts/app_voices.py) ──
+
+    @router.get("/app-voices")
+    async def get_app_voices(refresh: bool = False):
+        """The apps, each one's own voice (missing = the main voice), the
+        main voice, and every voice an app can pick (ElevenLabs voices with
+        their preview_url, and the local Kokoro voices)."""
+        from services.tts import app_voices
+        voices, problem = await run_in_threadpool(app_voices.all_voices, tts_service, refresh)
+        main = await run_in_threadpool(tts_service._load_settings)
+        return {"apps": app_voices.APPS, "choices": app_voices.choices(), "voices": voices,
+                "elevenlabs_problem": problem,
+                "main": {"provider": main.get("tts_provider"), "voice": main.get("tts_voice")}}
+
+    @router.put("/app-voices")
+    async def put_app_voices(request: Request):
+        """Admin: {app: {provider, voice}} sets that app's voice; {app: null}
+        puts it back on the main voice. Apps not named are left alone."""
+        require_admin(request)
+        from services.tts import app_voices
+        try:
+            body = await request.json()
+        except Exception:
+            body = None
+        try:
+            saved = app_voices.save_choices(body)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail={"message": str(e)})
+        return {"choices": saved}
 
     @router.post("/clear-cache")
     async def clear_tts_cache():
