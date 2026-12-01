@@ -44,7 +44,7 @@ class AITTSManager {
                 }
             } catch {}
 
-            const response = await fetch('/api/tts/stats');
+            const response = await fetch('/api/tts/stats?app=chat');
             const stats = await response.json();
             this.available = stats.available && stats.ready;
             this.playbackSpeed = stats.speed || 1;
@@ -163,7 +163,8 @@ class AITTSManager {
                 },
                 body: JSON.stringify({
                     text: plainText,
-                    format: 'audio'
+                    format: 'audio',
+                    app: 'chat'
                 })
             });
 

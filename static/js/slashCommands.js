@@ -2303,7 +2303,7 @@ async function _cmdTts(args, ctx) {
     const res = await fetch(`${API_BASE}/api/tts/synthesize`, {
       method: 'POST', credentials: 'same-origin',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ text, format: 'base64' })
+      body: JSON.stringify({ text, format: 'base64', app: 'chat' })
     });
     if (res.ok) {
       const data = await res.json();

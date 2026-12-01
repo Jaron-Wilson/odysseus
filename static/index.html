@@ -1942,6 +1942,19 @@
               </div>
               <div id="set-vcMsg" style="font-size:11px;color:color-mix(in srgb, var(--fg) 45%, transparent);"></div>
             </div>
+            <!-- Voices per app (static/js/appVoices.js, services/tts/app_voices.py).
+                 Each app can speak with its own voice; an app left on "Main voice"
+                 uses "Speaks with" and "Voice" above. -->
+            <div id="app-voices-settings" style="margin-top:12px;padding-top:10px;border-top:1px solid color-mix(in srgb, var(--fg) 10%, transparent)">
+              <h3 style="font-size:13px;margin:0 0 4px">Voices per app</h3>
+              <div class="admin-toggle-sub" style="margin-bottom:8px">Pick a voice for each app. "Main voice" is the one set above. ElevenLabs previews play the voice's recorded sample, so listening costs no credits.</div>
+              <div class="settings-col" id="set-avApps"></div>
+              <details style="margin-top:8px">
+                <summary style="cursor:pointer;font-size:12px;opacity:0.8">All voices</summary>
+                <div id="set-avList" class="settings-col" style="max-height:320px;overflow:auto;margin-top:6px"></div>
+              </details>
+              <div id="set-avMsg" style="font-size:11px;color:color-mix(in srgb, var(--fg) 45%, transparent);"></div>
+            </div>
           </div>
           <!-- Agent card moved to the Agent Tools tab. -->
           <!-- Image Generation removed — only inpaint remains in this build,
@@ -3318,6 +3331,7 @@
 <script type="module" src="/static/js/censor.js"></script>
 <script type="module" src="/static/js/sttEngines.js"></script>
 <script type="module" src="/static/js/ttsEngines.js"></script>
+<script type="module" src="/static/js/appVoices.js"></script>
 <script type="module" src="/static/app.js"></script>  <!-- app.js must be LAST -->
 <script type="module" src="/static/js/init.js"></script>
 <script type="module" src="/static/js/a11y.js"></script>

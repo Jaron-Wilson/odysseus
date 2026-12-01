@@ -384,7 +384,8 @@ async function _synthServer(text, signal) {
   const res = await fetch('/api/tts/synthesize', {
     method: 'POST', credentials: 'same-origin', signal,
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ text, format: 'audio' }),
+    // The call speaks with the "calls" voice (Settings > Voices per app), else the main one.
+    body: JSON.stringify({ text, format: 'audio', app: 'calls' }),
   });
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
@@ -395,7 +396,7 @@ async function _synthServer(text, signal) {
 
 /** What speaks: {kind: 'server'|'browser'|'none', voice, speed, ...}. */
 export async function resolveTts() {
-  const s = await _stats('/api/tts/stats');
+  const s = await _stats('/api/tts/stats?app=calls');
   const p = String(s.provider || 'disabled');
   const speed = Number(s.speed) || 1;
   const hasBrowser = typeof window.speechSynthesis !== 'undefined';
