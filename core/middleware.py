@@ -64,20 +64,70 @@ def is_mod_frame_cors(scope) -> bool:
     return origins == [b"null"]
 
 
+# The "Ask Odysseus" browser extension (routes/ext_routes.py): its side panel
+# calls /api/ext/* from a chrome-extension:// origin with a Bearer token (no
+# cookie), so those paths, and only those, answer that origin's CORS.
+EXT_PATH_PREFIX = "/api/ext/"
+EXT_ORIGIN_REGEX = r"chrome-extension://[a-z0-9]{16,64}"
+EXT_CORS_OPTIONS = dict(
+    allow_origin_regex=EXT_ORIGIN_REGEX,
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
+    allow_headers=["Accept", "Authorization", "Content-Type", "X-TZ-Offset", "X-TZ-Name"],
+    max_age=600,
+)
+
+
+def is_ext_cors(scope) -> bool:
+    """True for a request from a browser extension page to /api/ext/*."""
+    if scope.get("type") != "http" or not (scope.get("path") or "").startswith(EXT_PATH_PREFIX):
+        return False
+    origins = [v for k, v in scope.get("headers") or [] if k == b"origin"]
+    return len(origins) == 1 and origins[0].startswith(b"chrome-extension://")
+
+
+def ext_token_fenced(scopes, path: str) -> bool:
+    """True when an API token scoped only "ext" (the browser extension) asks
+    for anything outside /api/ext/*: it is refused, as the overlay and
+    location tokens are kept to their own routes."""
+    return set(scopes or []) == {"ext"} and not (path or "").startswith(EXT_PATH_PREFIX)
+
+
+def auth_error_response(request, status: int, message: str) -> JSONResponse:
+    """The auth middleware's JSON error, {"error": message}. On /api/ext/* it
+    also carries FastAPI's usual "detail" (the extension shows it) and, for an
+    extension origin, the CORS header: the auth middleware answers before the
+    CORS middleware sees the request, so the panel could not read it otherwise."""
+    path = request.url.path or ""
+    body, headers = {"error": message}, {}
+    if path.startswith(EXT_PATH_PREFIX):
+        body["detail"] = message
+        origin = request.headers.get("origin") or ""
+        if re.fullmatch(EXT_ORIGIN_REGEX, origin):
+            headers = {"Access-Control-Allow-Origin": origin, "Vary": "Origin"}
+    return JSONResponse(status_code=status, content=body, headers=headers)
+
+
 class ModAwareCORSMiddleware:
     """CORSMiddleware, except that mod frame requests (is_mod_frame_cors) go
     straight to the app. Starlette's CORSMiddleware answers every preflight
     itself and rejects `Origin: null` with a 400, so a sandboxed mod page could
-    never send a JSON POST or a custom header to its own routes."""
+    never send a JSON POST or a custom header to its own routes. The browser
+    extension's requests to /api/ext/* (is_ext_cors) get their own CORS
+    answer: any chrome-extension:// origin, no credentials."""
 
     def __init__(self, app, **cors_options):
         from starlette.middleware.cors import CORSMiddleware
         self.app = app
         self.cors = CORSMiddleware(app, **cors_options)
+        self.ext_cors = CORSMiddleware(app, **EXT_CORS_OPTIONS)
 
     async def __call__(self, scope, receive, send):
         if is_mod_frame_cors(scope):
             await self.app(scope, receive, send)
+            return
+        if is_ext_cors(scope):
+            await self.ext_cors(scope, receive, send)
             return
         await self.cors(scope, receive, send)
 

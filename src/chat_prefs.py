@@ -25,10 +25,14 @@ PREFS_FILE = os.path.join(DATA_DIR, "chat_prefs.json")
 # "claude" / "opencode" / "antigravity": which coding-agent engines this chat
 # may use (src/agent_tools/claude_code_tool.py ENGINES).
 # "private": never sent to a model or shared with other chats (src/private_chats.py).
+# "instructions": text pinned to this chat's system prompt on every turn, set
+# from the browser extension's side panel (routes/ext_routes.py), e.g. a
+# writing coach's rules for one chat. "" is none.
 DEFAULTS = {"claude": True, "opencode": True, "antigravity": True, "tidy": False, "bash_limit": 12,
-            "private": False}
+            "private": False, "instructions": ""}
 ENGINE_KEYS = ("opencode", "claude", "antigravity")
 BASH_LIMIT_MAX = 1000
+INSTRUCTIONS_MAX = 20000
 
 
 def _load() -> Dict[str, dict]:
@@ -79,6 +83,14 @@ def set_pref(session_id: str, key: str, value) -> dict:
             raise ValueError("bash_limit must be a whole number (0 for no limit)")
         if not 0 <= value <= BASH_LIMIT_MAX:
             raise ValueError(f"bash_limit must be between 0 (no limit) and {BASH_LIMIT_MAX}")
+    if key == "instructions":
+        if value is None:
+            value = ""
+        if not isinstance(value, str):
+            raise ValueError("instructions must be text")
+        value = value.strip()
+        if len(value) > INSTRUCTIONS_MAX:
+            raise ValueError(f"instructions must be at most {INSTRUCTIONS_MAX} characters")
     entry[key] = type(DEFAULTS[key])(value)
     if entry == DEFAULTS:
         data.pop(session_id, None)              # back to the defaults: nothing to keep
@@ -109,3 +121,30 @@ def bash_limit(session_id: str) -> int:
         return int(get(session_id).get("bash_limit", DEFAULTS["bash_limit"]))
     except (TypeError, ValueError):
         return DEFAULTS["bash_limit"]
+
+
+def instructions(session_id: str) -> str:
+    """This chat's pinned instructions ("" when none)."""
+    if not session_id:
+        return ""
+    v = (_load().get(session_id) or {}).get("instructions")
+    return v.strip() if isinstance(v, str) else ""
+
+
+INSTRUCTIONS_HEADER = "Instructions the user pinned to this chat (follow them on every turn):"
+
+
+def apply_instructions(messages: list, session_id: str) -> None:
+    """Add the chat's pinned instructions to the system message of a turn's
+    context (in place), the way other per-turn notes join it, so a model
+    that takes a single system message still gets them."""
+    text = instructions(session_id)
+    if not text or not isinstance(messages, list):
+        return
+    note = f"{INSTRUCTIONS_HEADER}\n{text}"
+    if messages and messages[0].get("role") == "system" and isinstance(messages[0].get("content"), str):
+        if note in messages[0]["content"]:
+            return
+        messages[0]["content"] = (messages[0]["content"] or "") + "\n\n" + note
+    else:
+        messages.insert(0, {"role": "system", "content": note})

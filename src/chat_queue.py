@@ -381,6 +381,12 @@ async def _prepare(sess, session_id: str, context: List[Dict]):
         context = trim_for_context(context, ctx_len)
     except Exception as e:
         logger.debug("queued send: context sizing skipped: %s", e)
+    try:
+        # Instructions pinned to this chat (src/chat_prefs.py), as an ordinary send has them.
+        from src import chat_prefs
+        chat_prefs.apply_instructions(context, session_id)
+    except Exception as e:
+        logger.debug("queued send: chat instructions skipped: %s", e)
     return context, ctx_len
 
 

@@ -50,6 +50,9 @@ logger = logging.getLogger(__name__)
 
 # Track active streams for partial-save safety net
 _active_streams: Dict[str, dict] = {}
+# The send and Stop handlers, for a server-side caller that runs a turn as a
+# user's own page would (the browser extension, routes/ext_routes.py).
+HANDLERS: Dict[str, Any] = {}
 _IMAGE_MODEL_PREFIXES = ("gpt-image", "dall-e", "chatgpt-image")
 
 
@@ -1867,4 +1870,6 @@ def setup_chat_routes(
 
         return StreamingResponse(stream_rewrite(), media_type="text/event-stream")
 
+    HANDLERS["chat_stream"] = chat_stream
+    HANDLERS["chat_stop"] = chat_stop
     return router
