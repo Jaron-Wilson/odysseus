@@ -658,3 +658,131 @@ def test_auth_errors_on_api_ext_carry_detail_and_cors():
     assert json.loads(r.body) == {"error": "Not authenticated"} and "access-control-allow-origin" not in r.headers
     scope.update(path="/api/ext/me", headers=[(b"origin", b"https://evil.example")])
     assert "access-control-allow-origin" not in auth_error_response(Request(scope), 401, "x").headers
+
+
+# ── GitHub pages, several tabs, attached files ───────────────────────────
+
+GH_URL = "https://github.com/ann/secret/blob/master/docs/guide.pdf"
+
+
+def _gh(monkeypatch, admin=True):
+    seen = []
+
+    async def fetch(url):
+        seen.append(url)
+        if "pic.png" in url:
+            return {"ok": True, "kind": "image", "title": "ann/secret/pic.png @ master", "text": "(an image, 4 bytes)",
+                    "url": url, "image": {"bytes": b"\x89PNG", "mime": "image/png", "name": "pic.png"}}
+        if "nope" in url:
+            return {"ok": False, "error": "not found, or the server's GitHub login cannot see it"}
+        return {"ok": True, "kind": "pdf", "title": "ann/secret/docs/guide.pdf @ master",
+                "text": "CSCN345 guide text", "url": url, "trimmed": False, "total": 18, "image": None}
+    monkeypatch.setattr(X, "fetch_github", fetch)
+    monkeypatch.setattr(X, "_is_admin", lambda request, owner: admin)
+    return seen
+
+
+def test_a_github_page_is_read_for_the_admin(env, monkeypatch):
+    seen = _gh(monkeypatch)
+    env.mgr.sessions["s1"] = Sess("s1", "Chat", "ann")
+    r = env.c.post("/api/ext/ask", headers=AUTH, json={
+        "session_id": "s1", "message": "What is this?",
+        "page": {"url": GH_URL, "title": "guide.pdf", "text": "This repository is private"}})
+    evs = _events(r)
+    assert evs[:2] == [{"type": "tool", "name": "github_read", "status": "start"},
+                       {"type": "tool", "name": "github_read", "status": "done"}]
+    assert seen == [GH_URL]
+    ctx = env.calls[0]["turn_context"]
+    assert ctx[0]["metadata"]["trusted"] is False and "UNTRUSTED" in ctx[0]["content"]
+    assert "CSCN345 guide text" in ctx[0]["content"] and "This repository is private" not in ctx[0]["content"]
+
+
+def test_a_github_image_is_attached_and_a_refusal_is_noted(env, monkeypatch):
+    _gh(monkeypatch)
+    env.mgr.sessions["s1"] = Sess("s1", "Chat", "ann")
+    env.c.post("/api/ext/ask", headers=AUTH, json={
+        "session_id": "s1", "message": "?", "page": {"url": "https://github.com/ann/secret/blob/master/pic.png"}})
+    assert env.uploads[0]["name"] == "pic.png" and env.uploads[0]["mime"] == "image/png"
+    assert json.loads(env.calls[0]["form"]["attachments"]) == ["up-1"]
+    env.c.post("/api/ext/ask", headers=AUTH, json={
+        "session_id": "s1", "message": "?", "page": {"url": "https://github.com/x/nope/blob/m/a", "text": "page"}})
+    body = env.calls[1]["turn_context"][0]["content"]
+    assert "Reading this from GitHub failed" in body and "Page text:\npage" in body
+
+
+def test_github_is_not_read_for_a_non_admin(env, monkeypatch):
+    seen = _gh(monkeypatch, admin=False)
+    env.mgr.sessions["s1"] = Sess("s1", "Chat", "ann")
+    evs = _events(env.c.post("/api/ext/ask", headers=AUTH, json={
+        "session_id": "s1", "message": "?", "page": {"url": GH_URL, "text": "the page"}}))
+    assert seen == [] and all(e.get("name") != "github_read" for e in evs)
+    assert "Page text:\nthe page" in env.calls[0]["turn_context"][0]["content"]
+
+
+def test_several_shared_tabs_each_get_a_header_and_page_is_not_doubled(env, monkeypatch):
+    seen = _gh(monkeypatch)
+    env.mgr.sessions["s1"] = Sess("s1", "Chat", "ann")
+    r = env.c.post("/api/ext/ask", headers=AUTH, json={
+        "session_id": "s1", "message": "Compare",
+        "page": {"url": "https://a.example/", "title": "A", "text": "alpha"},
+        "pages": [{"url": "https://a.example/", "title": "A", "text": "alpha"},
+                  {"url": "https://b.example/", "title": "B", "text": "beta " * 40000},
+                  {"url": GH_URL, "title": "guide"}]})
+    _events(r)
+    ctx = env.calls[0]["turn_context"]
+    assert len(ctx) == 1 and ctx[0]["metadata"]["trusted"] is False
+    body = ctx[0]["content"]
+    assert "shared 3 browser tabs" in body
+    assert body.count("===== Shared tab") == 3 and body.count("alpha") == 1
+    assert "CSCN345 guide text" in body and seen == [GH_URL]
+    assert "This tab's context trimmed" in body
+    assert len(body) < X.PAGES_CHARS + 5000
+
+
+def test_page_not_in_pages_is_added_first(env):
+    env.mgr.sessions["s1"] = Sess("s1", "Chat", "ann")
+    env.c.post("/api/ext/ask", headers=AUTH, json={
+        "session_id": "s1", "message": "?", "page": {"url": "https://a.example/", "text": "alpha"},
+        "pages": [{"url": "https://b.example/", "text": "beta"}]})
+    body = env.calls[0]["turn_context"][0]["content"]
+    assert body.index("alpha") < body.index("beta")
+    r = env.c.post("/api/ext/ask", headers=AUTH, json={"session_id": "s1", "message": "?", "pages": "nope"})
+    assert r.status_code == 400
+
+
+def _file(name, mime, raw):
+    import base64
+    return {"name": name, "mime": mime, "data": f"data:{mime};base64," + base64.b64encode(raw).decode()}
+
+
+def test_files_are_saved_as_uploads_and_attached(env):
+    env.mgr.sessions["s1"] = Sess("s1", "Chat", "ann")
+    pdf = b"%PDF-1.4 fake"
+    r = env.c.post("/api/ext/ask", headers=AUTH, json={
+        "session_id": "s1", "message": "Read these",
+        "files": [_file("notes.pdf", "application/pdf", pdf), _file("a.txt", "text/plain", b"hello")]})
+    _events(r)
+    assert [(u["name"], u["mime"], u["bytes"], u["owner"], u["session_id"]) for u in env.uploads] == [
+        ("notes.pdf", "application/pdf", pdf, "ann", "s1"), ("a.txt", "text/plain", b"hello", "ann", "s1")]
+    assert json.loads(env.calls[0]["form"]["attachments"]) == ["up-1", "up-1"]
+
+
+def test_bad_files_are_refused_before_anything_runs(env, monkeypatch):
+    env.mgr.sessions["s1"] = Sess("s1", "Chat", "ann")
+
+    def ask(files):
+        return env.c.post("/api/ext/ask", headers=AUTH, json={"session_id": "s1", "message": "?", "files": files})
+    ok = _file("a.txt", "text/plain", b"x")
+    r = ask([ok] * 6)
+    assert r.status_code == 400 and "at most 5" in r.json()["detail"]
+    assert ask([_file("setup.exe", "application/pdf", b"%PDF")]).status_code == 400
+    assert ask([_file("run.sh", "text/plain", b"echo")]).status_code == 400
+    assert ask([_file("x.pdf", "application/pdf", b"MZ\x90\x00")]).status_code == 400
+    assert ask([_file("x.bin", "application/x-msdownload", b"abc")]).status_code == 400
+    assert ask([_file("x.html", "text/html", b"<script>")]).status_code == 400
+    assert ask([{"name": "a.txt", "mime": "text/plain", "data": "not a data url"}]).status_code == 400
+    assert ask([dict(_file("a.txt", "text/plain", b"x"), mime="image/png")]).status_code == 400
+    monkeypatch.setattr(X, "MAX_FILE_BYTES", 10)
+    r = ask([_file("big.txt", "text/plain", b"y" * 11)])
+    assert r.status_code == 413 and "detail" in r.json()
+    assert env.uploads == [] and env.calls == []

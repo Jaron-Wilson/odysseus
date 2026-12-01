@@ -29,6 +29,7 @@ from .bg_job_tools import ManageBgJobsTool
 from .opencode_chat_tool import OpenCodeChatTool
 from .services_tools import ManageServicesTool
 from .location_tool import MyLocationTool
+from .github_tool import GitHubReadTool
 
 TOOL_HANDLERS = {
     "bash": BashTool().execute,
@@ -53,6 +54,7 @@ TOOL_HANDLERS = {
     "opencode_chat": OpenCodeChatTool().execute,
     "manage_services": ManageServicesTool().execute,
     "my_location": MyLocationTool().execute,
+    "github_read": GitHubReadTool().execute,
 }
 
 # ---------------------------------------------------------------------------
@@ -104,6 +106,8 @@ TOOL_TAGS = {"bash", "python", "web_search", "web_fetch", "read_file", "write_fi
              "whats_new",
              # Where the user is, and drive times (src/user_location.py).
              "my_location",
+             # Files, PRs and issues in the owner's GitHub repos, read-only (src/github_read.py).
+             "github_read",
              # Generic loopback to any UI-button endpoint (cookbook,
              # gallery, email folders, etc.) — agent uses this when
              # there's no named tool wrapper for the action.

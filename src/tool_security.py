@@ -13,6 +13,8 @@ logger = logging.getLogger(__name__)
 # state changes, or generic loopback/integration surfaces.
 NON_ADMIN_BLOCKED_TOOLS = {
     "bash",
+    # The server's GitHub login reads private repos: the owner (admin) only.
+    "github_read",
     "python",
     "manage_bg_jobs",
     "opencode_chat",
@@ -67,6 +69,7 @@ NON_ADMIN_BLOCKED_TOOLS = {
 # (read_file, grep, glob, ls) instead of freestyle shell.
 PLAN_MODE_READONLY_TOOLS = {
     "read_file",
+    "github_read",
     "grep",
     "glob",
     "ls",

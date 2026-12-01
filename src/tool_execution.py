@@ -240,6 +240,7 @@ logger = logging.getLogger(__name__)
 
 _ADMIN_TOOLS = {
     "app_api",
+    "github_read",
     "opencode_chat",
     "manage_endpoints",
     "manage_mcp",
@@ -990,6 +991,15 @@ async def _execute_tool_block(
         except Exception as e:
             logger.warning("my_location failed: %s", e, exc_info=True)
             result = {"error": f"my_location: {type(e).__name__}: {e}"[:400], "exit_code": 1}
+    elif tool == "github_read":
+        # The owner's GitHub repos, read-only (src/github_read.py); admin only (_ADMIN_TOOLS above).
+        desc = f"github_read: {content.split(chr(10))[0][:80]}"
+        from src.agent_tools import TOOL_HANDLERS
+        try:
+            result = await TOOL_HANDLERS["github_read"](content, {"owner": owner, "session_id": session_id})
+        except Exception as e:
+            logger.warning("github_read failed: %s", type(e).__name__)
+            result = {"error": f"github_read: {type(e).__name__}"[:400], "exit_code": 1}
     elif tool == "notify_device":
         desc = f"notify_device: {content.split(chr(10))[0][:80]}"
         from src.agent_tools import TOOL_HANDLERS

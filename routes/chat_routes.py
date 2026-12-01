@@ -854,6 +854,7 @@ def setup_chat_routes(
                 "search_chats",       # past chat history
                 "manage_skills",      # skill presets tied to user
                 "my_location",        # where the user's devices are
+                "github_read",        # the owner's private GitHub repos
             })
 
         # Enforce per-user privileges
