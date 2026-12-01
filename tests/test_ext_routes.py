@@ -786,3 +786,47 @@ def test_bad_files_are_refused_before_anything_runs(env, monkeypatch):
     r = ask([_file("big.txt", "text/plain", b"y" * 11)])
     assert r.status_code == 413 and "detail" in r.json()
     assert env.uploads == [] and env.calls == []
+
+
+# ── a screenshot sent to a text-only model ──────────────────────────────
+
+class _ShotUploads:
+    def __init__(self, path):
+        self.path = path
+
+    def resolve_upload(self, fid, owner=None):
+        return {"id": fid, "name": "screenshot.jpg", "mime": "image/jpeg", "path": self.path, "size": 1}
+
+    def is_image_file(self, name, mime=""):
+        return True
+
+
+@pytest.mark.asyncio
+async def test_a_panel_screenshot_for_a_text_only_model_is_described_by_the_gateway_describer(monkeypatch, tmp_path):
+    """The panel's screenshot is an upload the web app's turn reads
+    (src/chat_handler.py). With no vision model set and a text-only chat
+    model, the gateway auto model's describer reads it, for the question."""
+    from src import chat_handler, document_processor as dp, gateway_router, openai_gateway, settings
+    shot = tmp_path / "screenshot.jpg"
+    shot.write_bytes(b"\xff\xd8not-really-a-jpeg")
+    monkeypatch.setattr(chat_handler, "UPLOAD_DIR", str(tmp_path))
+    monkeypatch.setattr(chat_handler, "model_supports_vision", lambda *a, **k: False)
+    monkeypatch.setattr(settings, "get_setting", lambda k, d=None: {"vision_enabled": True, "vision_model": ""}.get(k, d))
+    monkeypatch.setattr(dp, "_load_vl_settings", lambda: {"vision_enabled": True, "vision_model": ""})
+    monkeypatch.setattr(gateway_router, "config", lambda: {"describer": "desk:qwen2.5vl:7b", "disabled": []})
+    monkeypatch.setattr(openai_gateway, "resolve",
+                        lambda m, o: ("http://desk.test/v1/chat/completions", {}, "qwen2.5vl:7b", False))
+    from src import endpoint_resolver
+    monkeypatch.setattr(endpoint_resolver, "resolve_vision_fallback_candidates", lambda owner=None: [])
+    calls = []
+    monkeypatch.setattr(dp, "llm_call", lambda url, model, messages, headers=None, timeout=None:
+                        calls.append((model, messages[0]["content"][0]["text"])) or "Outline: Intro, Methods")
+    monkeypatch.setattr(chat_handler, "build_user_content", lambda text, *a, **k: text)
+    h = chat_handler.ChatHandler(session_manager=None, memory_manager=None, chat_processor=None,
+                                 research_handler=None, preset_manager=None, upload_handler=_ShotUploads(str(shot)))
+    sess = SimpleNamespace(model="qwen3.8:27b", endpoint_url="", owner="jaron", id="s1")
+    enhanced, _uc, _t, _yt, meta = await h.preprocess_message("im section 1", ["shot1.jpg"], sess,
+                                                             auto_opened_docs=[])
+    assert calls and calls[0][0] == "qwen2.5vl:7b" and "im section 1" in calls[0][1]
+    assert "Outline: Intro, Methods" in enhanced and "No vision model configured" not in enhanced
+    assert meta[0]["vision_model"] == "qwen2.5vl:7b"

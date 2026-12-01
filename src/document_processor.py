@@ -254,6 +254,25 @@ def _load_vl_settings() -> dict:
         return {}
 
 
+def _gateway_describer(owner: str | None = None):
+    """(url, model_id, headers) of the gateway auto model's image describer,
+    or None when it is unset, turned off for auto, unknown or needs a
+    translated (non OpenAI) API."""
+    try:
+        from src import gateway_router, openai_gateway
+        cfg = gateway_router.config()
+        model = str(cfg.get("describer") or "").strip()
+        if not model or model in gateway_router.disabled_models(cfg):
+            return None
+        url, headers, name, translate = openai_gateway.resolve(model, owner)
+        if translate or not url or not name:
+            return None
+        return url, name, headers
+    except Exception as e:
+        logger.info("[vision] the gateway describer is not usable: %s", type(e).__name__)
+        return None
+
+
 def _resolve_vl_model(configured: str, owner: str | None = None) -> tuple:
     """Resolve the vision model to (url, model_id, headers).
 
@@ -264,6 +283,15 @@ def _resolve_vl_model(configured: str, owner: str | None = None) -> tuple:
 
     if configured:
         return _resolve_model(configured, owner=owner)
+
+    # The gateway's auto model already has a vision model that describes
+    # images for text-only models (gateway_router "describer"). With no
+    # vision model set here, use the same one, so a screenshot sent to a
+    # text-only chat model (the web app or the Ask Odysseus panel) is still
+    # read instead of answered with "No vision model configured".
+    relay = _gateway_describer(owner)
+    if relay:
+        return relay
 
     # Auto-detect: try known vision-capable models in priority order
     candidates = [
@@ -281,8 +309,20 @@ def _resolve_vl_model(configured: str, owner: str | None = None) -> tuple:
     raise ValueError("No vision model available")
 
 
-def analyze_image_with_vl_result(image_path: str, owner: str | None = None) -> dict:
-    """Analyze an image and return both text and the model that produced it."""
+def _describe_prompt(question: str = "") -> str:
+    """The gateway auto model's describer prompt (src/gateway_router.py
+    describe_images): written for the user's question, text copied exactly."""
+    q = str(question or "").strip()[:1500]
+    if not q:
+        return "Describe this image in detail"
+    return ("Describe this image for someone who cannot see it, so they can answer the question below. "
+            "Copy any text, code, numbers and error messages in it exactly. Be complete but concise."
+            f"\n\nThe question: {q}")
+
+
+def analyze_image_with_vl_result(image_path: str, owner: str | None = None, question: str = "") -> dict:
+    """Analyze an image and return both text and the model that produced it.
+    `question`, the user's message, focuses the description on it."""
     logger.info(f"Analyzing image with VL model: {image_path}")
     try:
         settings = _load_vl_settings()
@@ -306,7 +346,7 @@ def analyze_image_with_vl_result(image_path: str, owner: str | None = None) -> d
             {
                 "role": "user",
                 "content": [
-                    {"type": "text", "text": "Describe this image in detail"},
+                    {"type": "text", "text": _describe_prompt(question)},
                     {"type": "image_url", "image_url": {"url": f"data:image/{img_format};base64,{img_data}"}},
                 ],
             }
