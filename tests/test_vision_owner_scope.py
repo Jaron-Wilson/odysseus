@@ -26,6 +26,7 @@ def test_configured_vision_model_resolution_passes_owner(monkeypatch):
 
 def test_auto_detected_vision_model_resolution_passes_owner(monkeypatch):
     seen = []
+    monkeypatch.setattr(dp, "_gateway_describer", lambda owner=None: None)
 
     def fake_resolve_model(spec, owner=None):
         seen.append((spec, owner))
@@ -92,10 +93,50 @@ def test_request_vision_call_sites_pass_owner():
     gallery_source = (ROOT / "routes" / "gallery_routes.py").read_text()
     memory_source = (ROOT / "routes" / "memory_routes.py").read_text()
 
-    assert 'analyze_image_with_vl_result(file_info["path"], owner=owner)' in chat_source
+    assert 'analyze_image_with_vl_result, file_info["path"], owner=owner' in chat_source
     assert "analyze_image_with_vl(path, owner=current_user)" in upload_source
     assert "_process_pdf(path, owner=owner)" in processor_source
     assert "_process_pdf(pdf_path, owner=user)" in document_source
     assert "_resolve_vl_model(vl_model, owner=user)" in document_source
     assert "_resolve_vl_model(configured, owner=user)" in gallery_source
     assert "_process_pdf(tmp_path, owner=_owner(request))" in memory_source
+
+
+def test_no_vision_model_set_uses_the_gateway_describer(monkeypatch):
+    """The relay the gateway's auto model uses for text-only models: with no
+    vision model in Settings, its describer reads the image."""
+    from src import gateway_router, openai_gateway
+    seen = []
+    monkeypatch.setattr(gateway_router, "config", lambda: {"describer": "desk:qwen2.5vl:7b", "disabled": []})
+    monkeypatch.setattr(openai_gateway, "resolve", lambda m, owner: seen.append((m, owner)) or
+                        ("http://desk.test/v1/chat/completions", {"X": "1"}, "qwen2.5vl:7b", False))
+    monkeypatch.setattr(ai_interaction, "_resolve_model",
+                        lambda *a, **k: (_ for _ in ()).throw(AssertionError("no guessing when the describer works")))
+    assert dp._resolve_vl_model("", owner="alice") == ("http://desk.test/v1/chat/completions", "qwen2.5vl:7b", {"X": "1"})
+    assert seen == [("desk:qwen2.5vl:7b", "alice")]
+
+
+def test_a_disabled_or_unknown_describer_is_not_used(monkeypatch):
+    from src import gateway_router, openai_gateway
+    monkeypatch.setattr(gateway_router, "config", lambda: {"describer": "desk:vl", "disabled": ["desk:vl"]})
+    assert dp._gateway_describer("alice") is None
+    monkeypatch.setattr(gateway_router, "config", lambda: {"describer": "desk:vl", "disabled": []})
+    monkeypatch.setattr(openai_gateway, "resolve", lambda m, o: (_ for _ in ()).throw(LookupError("no model")))
+    assert dp._gateway_describer("alice") is None
+    monkeypatch.setattr(openai_gateway, "resolve", lambda m, o: ("http://x/v1/messages", {}, "claude", True))
+    assert dp._gateway_describer("alice") is None
+
+
+def test_the_description_is_written_for_the_question(monkeypatch, tmp_path):
+    seen = {}
+    monkeypatch.setattr(dp, "_load_vl_settings", lambda: {"vision_enabled": True, "vision_model": ""})
+    monkeypatch.setattr(dp, "_resolve_vl_model", lambda c, owner=None: ("http://v.test", "vl", {}))
+    monkeypatch.setattr(dp, "llm_call", lambda url, model, messages, headers=None, timeout=None:
+                        seen.setdefault("prompt", messages[0]["content"][0]["text"]) and "a doc outline")
+    from src import endpoint_resolver
+    monkeypatch.setattr(endpoint_resolver, "resolve_vision_fallback_candidates", lambda owner=None: [])
+    image = tmp_path / "s.png"
+    image.write_bytes(b"x")
+    out = dp.analyze_image_with_vl_result(str(image), owner="alice", question="which part is mine?")
+    assert out == {"text": "a doc outline", "model": "vl"}
+    assert "which part is mine?" in seen["prompt"] and "exactly" in seen["prompt"]
