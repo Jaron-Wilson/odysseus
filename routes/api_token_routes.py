@@ -30,6 +30,9 @@ ALLOWED_SCOPES = {
     "inbound:read",
     # Write-only: report one device's position to /api/location (the car app).
     "location",
+    # The "Ask Odysseus" browser extension's side panel: /api/ext/* only
+    # (routes/ext_routes.py), as its owner.
+    "ext",
 }
 TOKEN_PROFILES = {
     "chat": ["chat"],

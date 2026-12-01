@@ -672,6 +672,26 @@ async def build_chat_context(
             messages.insert(_at, _pr_msg)
     except Exception:
         logger.debug("What's new context skipped", exc_info=True)
+    # Instructions the user pinned to this chat (src/chat_prefs.py), every
+    # turn. After compaction, like the PRs above, so they are never summarized.
+    try:
+        from src import chat_prefs as _chat_prefs
+        _chat_prefs.apply_instructions(messages, session_id)
+    except Exception:
+        logger.debug("Chat instructions skipped", exc_info=True)
+    # Context a server-side caller added for this turn only: the page the
+    # browser extension's side panel is on (routes/ext_routes.py). It is read
+    # from request.state, which no client can set, and goes just before the
+    # new message without being saved in the chat.
+    _turn_ctx = getattr(getattr(request, "state", None), "turn_context", None)
+    if isinstance(_turn_ctx, list) and _turn_ctx:
+        _at = len(messages)
+        if messages and messages[-1].get("role") == "user":
+            _at -= 1
+        for _m in _turn_ctx:
+            if isinstance(_m, dict):
+                messages.insert(_at, {**_m, "_protected": True})
+                _at += 1
     messages = trim_for_context(messages, context_length)
 
     return ChatContext(

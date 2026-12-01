@@ -52,8 +52,8 @@ from core.constants import (
     REQUEST_TIMEOUT, OPENAI_API_KEY, AUTH_FILE,
 )
 from core.database import SessionLocal, ApiToken
-from core.middleware import (ModAwareCORSMiddleware, SecurityHeadersMiddleware, is_cors_preflight,
-                             is_openai_api_path, openai_auth_error)
+from core.middleware import (ModAwareCORSMiddleware, SecurityHeadersMiddleware, auth_error_response,
+                             is_cors_preflight, is_openai_api_path, openai_auth_error)
 from core.auth import AuthManager, normalize_known_username
 from core.exceptions import (
     SessionNotFoundError, InvalidFileUploadError,
@@ -148,6 +148,7 @@ _TIMEOUT_EXEMPT_PREFIXES = (
     "/ide/",                # the code editor proxy: long polls and big downloads stream
     "/mods/",               # mods (src/mods/proxy.py): camera streams, SSE, uploads
     "/api/mods/",           # installing a mod clones and runs its setup
+    "/api/ext/",            # the browser extension: its ask is an SSE reply, its voice routes speak and listen
 )
 
 
@@ -382,7 +383,7 @@ if AUTH_ENABLED:
                 if len(raw_token) < 12 or len(raw_token) > 100:
                     if is_openai_api_path(path):
                         return openai_auth_error("Invalid API token.")
-                    return JSONResponse(status_code=401, content={"error": "Invalid API token"})
+                    return auth_error_response(request, 401, "Invalid API token")
                 prefix = raw_token[:8]
                 try:
                     if app.state._token_cache_dirty:
@@ -434,6 +435,12 @@ if AUTH_ENABLED:
                                 path == "/api/location" or path.startswith("/api/location/")):
                             return JSONResponse(status_code=403,
                                                 content={"error": "This token only works for /api/location"})
+                        # And a token scoped only "ext" (the Ask Odysseus browser
+                        # extension) reaches /api/ext/* and nothing else.
+                        from core.middleware import ext_token_fenced
+                        if ext_token_fenced(matched_scopes, path):
+                            return JSONResponse(status_code=403,
+                                                content={"error": "This token only works for /api/ext"})
                         request.state.current_user = "api"
                         request.state.api_token = True
                         request.state.api_token_id = matched_id
@@ -445,7 +452,7 @@ if AUTH_ENABLED:
                 # Invalid bearer token — reject immediately
                 if is_openai_api_path(path):
                     return openai_auth_error("Invalid API token.")
-                return JSONResponse(status_code=401, content={"error": "Invalid API token"})
+                return auth_error_response(request, 401, "Invalid API token")
 
             # --- Cookie-based session auth ---
             token = request.cookies.get(SESSION_COOKIE)
@@ -457,7 +464,7 @@ if AUTH_ENABLED:
                         "No API key provided. Send 'Authorization: Bearer <token>' with an Odysseus API token "
                         "that has the chat scope.", "missing_api_key")
                 if path.startswith("/api/"):
-                    return JSONResponse(status_code=401, content={"error": "Not authenticated"})
+                    return auth_error_response(request, 401, "Not authenticated")
                 return RedirectResponse(url="/login", status_code=302)
 
             # When a browser page on each machine last talked to us, so the
@@ -742,6 +749,9 @@ app.include_router(setup_chat_prefs_routes())
 # Opt-in per-device location, for "how long from here to X" (src/user_location.py).
 from routes.location_routes import setup_location_routes
 app.include_router(setup_location_routes())
+# The "Ask Odysseus" browser extension's side panel (an "ext" API token)
+from routes.ext_routes import setup_ext_routes
+app.include_router(setup_ext_routes(upload_handler))
 # Approvals: Ask or Auto, the safety check model, the Auto mode log (src/auto_mode.py).
 from routes.auto_mode_routes import setup_auto_mode_routes
 app.include_router(setup_auto_mode_routes())
