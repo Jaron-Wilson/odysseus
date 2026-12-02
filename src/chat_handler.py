@@ -92,6 +92,20 @@ class ChatHandler:
     # Preprocessing — shared between /api/chat and /api/chat_stream
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _from_other_private_chat(upload_info: Dict[str, Any], sess) -> bool:
+        """An upload that arrived in another, private chat (src/private_chats.py)
+        is never read from this one."""
+        src_sid = str((upload_info or {}).get("session_id") or "")
+        if not src_sid or src_sid == str(getattr(sess, "id", "") or ""):
+            return False
+        try:
+            from src import private_chats
+            return private_chats.is_private(src_sid)
+        except Exception:
+            logger.exception("[private] could not check upload %s", (upload_info or {}).get("id"))
+            return True
+
     async def preprocess_message(
         self,
         message: str,
@@ -152,8 +166,14 @@ class ChatHandler:
         if effective_att_ids:
             for att_id in effective_att_ids:
                 fi = self.upload_handler.resolve_upload(att_id, owner=owner)
+                if fi and self._from_other_private_chat(fi, sess):
+                    logger.warning("Attachment %s belongs to a private chat; not read here", att_id)
+                    continue
                 if fi:
                     files_by_id[att_id] = fi
+            # Only what resolved goes on (build_user_content would look the
+            # skipped ones up again).
+            effective_att_ids = [a for a in effective_att_ids if a in files_by_id]
 
             for att_id in effective_att_ids:
                 fi = files_by_id.get(att_id)
