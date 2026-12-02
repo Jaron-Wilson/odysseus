@@ -345,6 +345,16 @@ def setup_openai_gateway_routes() -> APIRouter:
                 return _error(decision.get("status") or 503, decision["error"], decision.get("code"))
             extra["X-Odysseus-Route"] = f"{decision['model']}; {decision['reason']}"[:500]
             state["reason"] = str(decision.get("reason") or "")[:300]
+        else:
+            # a model asked for by name that cannot read images still gets them, described (src/gateway_router.py)
+            try:
+                payload, relayed = await auto_router.relay_images(payload, owner, _complete)
+            except Exception as e:
+                relayed = None
+                logger.warning("gateway: image relay failed: %s", type(e).__name__)
+            if relayed:
+                extra["X-Odysseus-Images"] = relayed["reason"].encode("ascii", "replace").decode()[:300]
+                state["reason"] = relayed["reason"][:300]
         model_id = str(payload.get("model") or "")
         state["resolved"] = model_id
         extra["X-Odysseus-Model"] = model_id.encode("ascii", "replace").decode()
