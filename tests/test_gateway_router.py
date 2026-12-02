@@ -530,3 +530,12 @@ def test_a_message_seen_before_is_not_embedded_again(monkeypatch):
         return await fake_embed(texts)
     asyncio.run(R.classify(cfg, "jaron", "easy: rename this", Models(), embed=own_embed))
     assert own == [["easy: rename this"]]
+
+
+def test_one_model_for_every_route_keeps_its_tools(monkeypatch):
+    # when the chat route points at the same model as fast and strong, a plain question must keep its tools
+    same = R.DEFAULTS["fast"]
+    monkeypatch.setitem(R.DEFAULTS, "chat", same)
+    monkeypatch.setitem(R.DEFAULTS, "strong", same)
+    (out, d), _ = run({**chat({"role": "user", "content": "chat: what does git stash pop do?"}), **TOOLS})
+    assert out["model"] == same and out["tools"] and out["tool_choice"] == "auto"

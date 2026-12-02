@@ -868,7 +868,9 @@ async def route(payload: Dict, owner: Optional[str], complete: Complete, embed=N
     out = dict(payload, model=model)
     if pick and model == pick["model"] and pick.get("effort") and not payload.get("reasoning_effort"):
         out["reasoning_effort"] = pick["effort"]
-    if model == cfg.get("chat"):
+    # only the dedicated tool-less chat model loses the tools; when the chat route points at the same model as
+    # fast or strong (one model for everything), the tools must stay or agents stop working
+    if model == cfg.get("chat") and model not in (cfg.get("fast"), cfg.get("strong")):
         for k in ("tools", "tool_choice", "parallel_tool_calls", "functions", "function_call"):
             out.pop(k, None)
     images = _images_in(messages)
