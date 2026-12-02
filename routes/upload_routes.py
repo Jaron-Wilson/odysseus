@@ -83,6 +83,12 @@ def setup_upload_routes(upload_handler):
         # isinstance, not truthiness: the tests call this function directly,
         # where the default is FastAPI's Form sentinel rather than a string.
         _session_id = session_id.strip() if isinstance(session_id, str) else ""
+        # A private chat (src/private_chats.py) is never sent to a model, so
+        # nothing is uploaded into it to be read later.
+        if _session_id:
+            from src import private_chats
+            if private_chats.is_private(_session_id):
+                raise HTTPException(403, private_chats.REFUSAL)
 
         for u in files:
             try:

@@ -13,10 +13,11 @@
 // an ask_user question) gets its card from cards.js; answering one attaches
 // to the run the server starts with the answer.
 
-import { api, chatStream, readSSE, resumeStream, HttpError } from './api.js';
+import { api, chatStream, readSSE, resumeStream, uploadFiles, HttpError } from './api.js';
 import { render, plain, esc } from './md.js';
 import * as Mods from './mods.js';
 import * as Cards from './cards.js';
+import * as Files from './files.js';
 import { parseHash } from '../modLinksCore.js';
 import * as Loc from '../deviceLocation.js';
 
@@ -42,6 +43,7 @@ const S = {
   models: null,               // /api/models, once fetched
   tools: localStorage.getItem('fast-tools') !== '0',
   live: null,                 // {sid, ctrl, view} while a reply streams in
+  files: [],                  // documents waiting to go with the next message (./files.js)
 };
 
 // ── Small helpers ────────────────────────────────────────────────────────
@@ -102,15 +104,29 @@ const ICON = {
 
 // ── Messages ─────────────────────────────────────────────────────────────
 
-function userEl(text) {
+function userEl(text, atts) {
   const el = document.createElement('div');
   el.className = 'msg user';
-  const b = document.createElement('div');
-  b.className = 'bubble';
-  b.textContent = text;
-  el.appendChild(b);
+  if (atts && atts.length) {
+    const a = document.createElement('div');
+    a.className = 'fchips';
+    for (const f of atts) a.appendChild(Files.chip(f));
+    el.appendChild(a);
+  }
+  if (text) {
+    const b = document.createElement('div');
+    b.className = 'bubble';
+    b.textContent = text;
+    el.appendChild(b);
+  }
   return el;
 }
+
+/** The documents a stored user message carried (its metadata, as the server saved it). */
+const attsOf = (m) => {
+  const a = m && m.metadata && m.metadata.attachments;
+  return Array.isArray(a) ? a.filter((x) => x && x.id) : [];
+};
 
 function contentText(c) {
   if (Array.isArray(c)) return c.map((p) => (typeof p === 'string' ? p : (p && p.type === 'text' ? p.text : ''))).filter(Boolean).join('\n');
@@ -218,7 +234,7 @@ function msgEl(m, last = false) {
     const src = (m.metadata || {}).source;
     const hit = ANSWER_RE.exec(text);
     if (hit && (ANSWER_SOURCES.has(src) || !src)) return answerNote(hit[1]);
-    return userEl(text.replace(/\s*\[\d+ attachment\(s\)\]$/, ''));
+    return userEl(text.replace(/\s*\[\d+ attachment\(s\)\]$/, ''), attsOf(m));
   }
   if (m.role === 'assistant') return aiFromHistory(m, last);
   return null;
@@ -373,7 +389,7 @@ class LiveReply {
 
 function setStreaming(redraw = false) {
   const on = !!(S.live && S.live.sid === S.cur);
-  app.classList.toggle('streaming', on && !input.value.trim());
+  app.classList.toggle('streaming', on && !input.value.trim() && !S.files.length);
   if (redraw) drawChats();
 }
 
@@ -543,12 +559,15 @@ function agentToolFlags(store = localStorage) {
   return { allow_web_search: on('web') ? 'true' : undefined, allow_bash: on('bash') ? 'true' : undefined };
 }
 
-async function send(text, { retry = false } = {}) {
+async function send(text, { retry = false, atts = null } = {}) {
   text = String(text || '').trim();
-  if (!text) return;
+  // Documents waiting in the composer go with this message (a retry resends
+  // the ones the message had).
+  const pending = retry ? [] : S.files;
+  if (!text && !pending.length && !(atts && atts.length)) return;
   // "yes" / "no" (and "approve" / "deny") with exactly one approval or plan
   // waiting in this chat: that is the button, not a message.
-  const verb = !retry && S.cur && Cards.typedAnswer(text);
+  const verb = !retry && !pending.length && S.cur && Cards.typedAnswer(text);
   if (verb) {
     const waiting = Cards.pendingCards(msgsEl);
     if (waiting.length === 1) {
@@ -560,19 +579,32 @@ async function send(text, { retry = false } = {}) {
       return;
     }
   }
+  // A message sent while a reply runs is queued as text only (src/chat_queue.py),
+  // so documents wait for the reply to finish.
+  if (pending.length && S.live && S.live.sid === S.cur) { toast('Documents go once the current reply finishes.'); return; }
   // Answering by typing: the question's buttons are spent.
   msgsEl.querySelectorAll('.fask').forEach((e) => e.remove());
   let sid;
   try { sid = await ensureChat(text); } catch (e) { toast(`Could not start a chat: ${e.message}`); return; }
+  // Upload first, into this chat (a private chat refuses: src/private_chats.py).
+  // On a failure nothing is sent and the files stay in the composer.
+  if (pending.length) {
+    setUploading(true);
+    try { atts = await uploadFiles(pending, sid); } catch (e) { toast(`Upload failed: ${e.message}`, 5000); return; } finally { setUploading(false); }
+    S.files = [];
+    drawFiles();
+  }
+  atts = (atts || []).map((f) => ({ id: f.id, name: f.name, mime: f.mime, size: f.size }));
   if (!retry) { input.value = ''; autosize(); }
-  msgsEl.appendChild(userEl(text));
-  S.hist.push({ role: 'user', content: text });
+  msgsEl.appendChild(userEl(text, atts));
+  S.hist.push({ role: 'user', content: text, metadata: atts.length ? { attachments: atts } : undefined });
   const view = new LiveReply(S.model.label || modelName(S.model.model));
   msgsEl.appendChild(view.el);
   toBottom();
   if (S.live && S.live.sid !== sid) detach();
   const out = await runStream(sid, view, (signal) => chatStream({
     message: text, session: sid, mode: S.tools ? 'agent' : 'chat',
+    attachments: atts.length ? JSON.stringify(atts.map((f) => f.id)) : undefined,
     ...(S.tools ? agentToolFlags() : {}),
     ...Loc.fields(),
   }, signal));
@@ -586,7 +618,8 @@ async function retryLast() {
   let i = S.hist.length - 1;
   while (i >= 0 && S.hist[i].role !== 'user') i--;
   if (i < 0) return;
-  const text = contentText(S.hist[i].content);
+  const text = contentText(S.hist[i].content).replace(/\s*\[\d+ attachment\(s\)\]$/, '');
+  const atts = attsOf(S.hist[i]);
   try {
     await api(`/api/session/${encodeURIComponent(S.cur)}/truncate`, { method: 'POST', json: { keep_count: i } });
   } catch (e) { toast(`Retry failed: ${e.message}`); return; }
@@ -595,7 +628,7 @@ async function retryLast() {
   const users = msgsEl.querySelectorAll('.msg.user');
   const lastUser = users[users.length - 1];
   if (lastUser) { while (lastUser.nextSibling) lastUser.nextSibling.remove(); lastUser.remove(); }
-  send(text, { retry: true });
+  send(text, { retry: true, atts });
 }
 
 // ── Chats in the sidebar ─────────────────────────────────────────────────
@@ -777,6 +810,33 @@ async function openModelMenu() {
 
 // ── Composer, sidebar, keys ──────────────────────────────────────────────
 
+// ── Documents in the composer ────────────────────────────────────────────
+
+function drawFiles() {
+  const strip = $('files');
+  strip.innerHTML = '';
+  S.files.forEach((f, i) => strip.appendChild(Files.chip(f, () => {
+    S.files.splice(i, 1);
+    drawFiles();
+    input.focus();
+  })));
+  strip.hidden = !S.files.length;
+  setStreaming();
+}
+
+function addFiles(list) {
+  const { files, skipped } = Files.pick(S.files, Array.from(list || []));
+  S.files = files;
+  drawFiles();
+  if (skipped.length) toast(`Left out: ${skipped.join('; ')}`, 5000);
+}
+
+function setUploading(on) {
+  $('attach-btn').disabled = on;
+  $('send').disabled = on;
+  $('files').classList.toggle('uploading', on);
+}
+
 function autosize() {
   input.style.height = 'auto';
   input.style.height = Math.min(input.scrollHeight, innerHeight * 0.4) + 'px';
@@ -788,7 +848,7 @@ const closeSide = () => { app.classList.remove('side-open'); $('scrim').hidden =
 function wire() {
   $('composer').addEventListener('submit', (e) => {
     e.preventDefault();
-    if (S.live && S.live.sid === S.cur && !input.value.trim()) { stop(); return; }
+    if (S.live && S.live.sid === S.cur && !input.value.trim() && !S.files.length) { stop(); return; }
     send(input.value);
   });
   input.addEventListener('input', autosize);
@@ -796,6 +856,26 @@ function wire() {
     if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && !TOUCH) { e.preventDefault(); $('composer').requestSubmit(); }
   });
   $('model-btn').addEventListener('click', openModelMenu);
+  // Documents: the paperclip, or dropped anywhere on the chat.
+  const fileIn = $('file-in');
+  fileIn.accept = Files.ACCEPT;
+  $('attach-btn').addEventListener('click', () => fileIn.click());
+  fileIn.addEventListener('change', () => { addFiles(fileIn.files); fileIn.value = ''; input.focus(); });
+  const main = $('main');
+  const hasFiles = (e) => Array.from((e.dataTransfer && e.dataTransfer.types) || []).includes('Files');
+  let depth = 0;
+  main.addEventListener('dragenter', (e) => { if (hasFiles(e)) { depth++; main.classList.add('dropping'); } });
+  main.addEventListener('dragleave', () => { if (depth && !--depth) main.classList.remove('dropping'); });
+  main.addEventListener('dragover', (e) => { if (hasFiles(e)) { e.preventDefault(); e.dataTransfer.dropEffect = 'copy'; } });
+  main.addEventListener('drop', (e) => {
+    if (!hasFiles(e)) return;
+    e.preventDefault();
+    depth = 0;
+    main.classList.remove('dropping');
+    if (Mods.current()) return;
+    addFiles(e.dataTransfer.files);
+    input.focus();
+  });
   const tb = $('tools-btn');
   tb.setAttribute('aria-pressed', String(S.tools));
   tb.addEventListener('click', () => {

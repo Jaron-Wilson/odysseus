@@ -207,6 +207,19 @@ details.tool.fail .tool-st { background: #e06c75; }
 .chip { display: inline-flex; align-items: center; gap: 4px; padding: 5px 10px; border-radius: 999px; font-size: 13px; color: var(--muted); border: 1px solid transparent; }
 .chip:hover { background: var(--hover); color: var(--fg); }
 .chip svg { width: 14px; height: 14px; }
+/* Attached documents (static/js/fast/files.js): in the composer and on sent messages. */
+.fchips { display: flex; flex-wrap: wrap; gap: 6px; }
+#files { margin: 2px 0 6px; }
+#files.uploading { opacity: .55; }
+.msg.user { flex-wrap: wrap; } .msg.user .fchips { width: 100%; justify-content: flex-end; margin-bottom: 6px; }
+.fchip { display: inline-flex; align-items: center; gap: 6px; max-width: 260px; padding: 4px 6px 4px 10px; border-radius: 10px; font-size: 13px;
+  background: var(--soft); border: 1px solid var(--border); }
+.fchip .fname { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fchip small { color: var(--muted); flex: none; }
+.fchip button { width: 20px; height: 20px; border-radius: 50%; color: var(--muted); line-height: 1; flex: none; }
+.fchip button:hover { background: var(--hover); color: var(--fg); }
+#attach-btn:disabled { opacity: .35; cursor: default; }
+#main.dropping #composer .box { border-color: var(--accent); border-style: dashed; }
 #tools-btn[aria-pressed="true"] { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 35%, transparent); }
 .send { width: 40px; height: 40px; border-radius: 50%; display: grid; place-items: center; background: var(--accent); color: var(--bg); }
 .send:disabled { opacity: .35; cursor: default; }

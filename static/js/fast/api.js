@@ -100,3 +100,17 @@ export async function resumeStream(sid, signal) {
   if (res.status === 401) { toLogin(); return null; }
   return res.ok ? res : null;
 }
+
+/**
+ * POST /api/upload: the full app's upload (src/upload_handler.py), tied to
+ * the chat it goes to. Resolves with [{id, name, mime, size}].
+ */
+export async function uploadFiles(files, sessionId, signal) {
+  const fd = new FormData();
+  for (const f of files) fd.append('files', f, f.name);
+  if (sessionId) fd.append('session_id', sessionId);
+  const res = await fetch('/api/upload', { method: 'POST', body: fd, credentials: 'same-origin', signal });
+  if (res.status === 401) { toLogin(); throw new HttpError(401, 'Signed out'); }
+  if (!res.ok) throw await errorOf(res);
+  return ((await res.json()).files || []);
+}
