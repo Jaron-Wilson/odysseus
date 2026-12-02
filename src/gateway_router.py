@@ -19,9 +19,15 @@ is still understood. In order:
    on a conversation's first step, with no images and no file named, and only when it is clearly a question; a near
    tie stays easy. The answer is kept for the conversation, so one session keeps one model; it can only move up
    (chat, easy, hard), never back.
-3. Images: when the model chosen cannot read images (Ollama reports it), each image is replaced with a description
-   from the vision model, written for the user's question. Descriptions are cached by image, since clients such as
-   opencode send the whole conversation again on every step.
+3. Images: when the model chosen cannot read images, each image is replaced with a description from the vision
+   model (``describer``), written for the user's question: a detailed description, then a verbatim transcript of
+   the text in it, as ``[image N (ref R), described by <describer>: ...]``. Descriptions are cached by image (and
+   question), since clients such as opencode send the whole conversation again on every step. Which models read
+   images: the ``vision`` and ``text_only`` settings, else the server (Ollama /api/show, llama-server /props), else
+   assumed to. Image parts read: OpenAI ``image_url`` (links and base64 data: URLs), ``input_image``, and
+   Anthropic-style ``image`` blocks. At most ``max_images`` new descriptions per request; when the describer cannot
+   answer and tesseract is installed (it is never installed for this), its OCR text is used instead.
+   The same relay (``relay_images``) also serves a model asked for by name, not only auto (``describe_direct``).
 
 Levels, like a ChatGPT model's (asked for on 2026-10-30): ``auto`` (also ``auto:default``) decides as above;
 ``auto:fast`` never uses the strong model (chat or easy only); ``auto:hard`` always uses it, with no classifying. The
@@ -109,6 +115,15 @@ DEFAULTS: Dict = {
     # tried in order when the model picked is offline or busy
     "fallback": ["desktop-jaron:qwen3:8b"],
     "describer": "desktop-jaron:qwen2.5vl:7b",
+    # Images for models that cannot read them (asked for on 2026-12-02: a text-only model should still "see"):
+    "describe_images": True,     # off: images are sent as they are, to every model
+    "describe_direct": True,     # also for a model asked for by name (not auto), when it is known not to read images
+    "max_images": 4,             # new descriptions per request; more images get a note instead (cached ones are free)
+    "ocr_fallback": True,        # when the describer cannot answer: tesseract, only if it is installed on the server
+    # what a model reads, by model id or bare model name, for servers that do not say (llama-server without /props,
+    # vLLM): "text_only" are never sent images, "vision" are never asked
+    "text_only": [],
+    "vision": [],
     # auto:remote: the model and reasoning effort for each route (they all read images and take tools)
     "remote": {
         "chat": {"model": "chatgpt:gpt-6-luna", "effort": "none"},
@@ -181,6 +196,7 @@ DEFAULTS: Dict = {
 }
 
 _lock = threading.Lock()
+_desc_lock = threading.Lock()
 _sticky: Dict[str, Dict] = {}            # conversation key -> {"route", "seen", "at"}
 _inflight: Dict[str, int] = {}           # endpoint slug -> gateway requests in progress
 _vision: Dict[str, bool] = {}            # model id -> reads images
@@ -355,14 +371,24 @@ def _desc_cache() -> Dict[str, str]:
         return {}
 
 
-def _desc_save(cache: Dict[str, str]) -> None:
-    if len(cache) > DESCRIPTION_CACHE_MAX:
-        cache = dict(list(cache.items())[-DESCRIPTION_CACHE_MAX:])
-    try:
-        with open(_desc_path(), "w") as f:
-            json.dump(cache, f)
-    except OSError:
-        pass
+def _desc_save(fresh: Dict[str, str]) -> None:
+    """Add new descriptions to the cache file: read again and merged under a lock, so two requests describing at
+    the same time do not drop each other's, and written whole (a temp file renamed over it). The newest
+    DESCRIPTION_CACHE_MAX are kept."""
+    with _desc_lock:
+        cache = _desc_cache()
+        for k, v in fresh.items():
+            cache.pop(k, None)
+            cache[k] = v
+        if len(cache) > DESCRIPTION_CACHE_MAX:
+            cache = dict(list(cache.items())[-DESCRIPTION_CACHE_MAX:])
+        path = _desc_path()
+        try:
+            with open(path + ".tmp", "w") as f:
+                json.dump(cache, f)
+            os.replace(path + ".tmp", path)
+        except OSError:
+            pass
 
 
 # ── in-flight requests per endpoint (all gateway traffic, not only auto) ──
@@ -422,12 +448,44 @@ def _text_of(content) -> str:
     return ""
 
 
+IMAGE_TYPES = ("image_url", "input_image", "image")
+
+
+def _is_image(part) -> bool:
+    """An image content part: OpenAI chat ``image_url``, OpenAI Responses ``input_image``, or an Anthropic-style
+    ``image`` block (some clients send those inside an OpenAI request)."""
+    return isinstance(part, dict) and part.get("type") in IMAGE_TYPES
+
+
+def image_url_of(part: Dict) -> str:
+    """The image as a URL (an http(s) link or a data: URL), whatever shape of part it came in; "" when it has none."""
+    if not _is_image(part):
+        return ""
+    if part.get("type") == "image":
+        src = part.get("source") or {}
+        if isinstance(src, dict):
+            if src.get("type") == "base64" and src.get("data"):
+                return f"data:{src.get('media_type') or 'image/png'};base64,{src['data']}"
+            if src.get("url"):
+                return str(src["url"])
+        return ""
+    v = part.get("image_url")
+    if isinstance(v, dict):
+        v = v.get("url")
+    return str(v or "")
+
+
+def image_ref(url: str) -> str:
+    """A short, stable name for an image (from its bytes, so the same image always gets the same one)."""
+    return hashlib.sha256((url or "").encode()).hexdigest()[:12]
+
+
 def _images_in(messages: List[Dict]) -> int:
     n = 0
     for m in messages:
-        c = m.get("content")
+        c = m.get("content") if isinstance(m, dict) else None
         if isinstance(c, list):
-            n += sum(1 for p in c if isinstance(p, dict) and p.get("type") == "image_url")
+            n += sum(1 for p in c if _is_image(p))
     return n
 
 
@@ -439,8 +497,7 @@ def _without_images(messages: List[Dict]) -> List[Dict]:
     for m in messages:
         c = m.get("content") if isinstance(m, dict) else None
         if isinstance(c, list):
-            m = dict(m, content=[{"type": "image_url"} if isinstance(p, dict) and p.get("type") == "image_url" else p
-                                 for p in c])
+            m = dict(m, content=[{"type": p["type"]} if _is_image(p) else p for p in c])
         out.append(m)
     return out
 
@@ -541,8 +598,22 @@ async def _embed(cfg: Dict, owner: Optional[str], texts: List[str]) -> List[List
         return r.json()["embeddings"]
 
 
+def _listed(cfg: Dict, key: str, model_id: str) -> bool:
+    """Is the model in the settings list ``key`` (by its full id or by its bare name)?"""
+    v = cfg.get(key) or []
+    names = {v} if isinstance(v, str) else {str(x) for x in v if x}
+    bare = model_id.split(":", 1)[1] if ":" in model_id else model_id
+    return model_id in names or bare in names
+
+
 async def _supports_images(model_id: str, owner: Optional[str]) -> bool:
-    """Ollama says whether a model reads images (/api/show "capabilities"); anything else is assumed to."""
+    """Does the model read images? The settings first ("vision", "text_only"), then the server: Ollama's /api/show
+    "capabilities", then llama-server's /props "modalities". A server that says neither is assumed to."""
+    cfg = config()
+    if _listed(cfg, "vision", model_id):
+        return True
+    if _listed(cfg, "text_only", model_id):
+        return False
     if model_id in _vision:
         return _vision[model_id]
     import httpx
@@ -551,10 +622,17 @@ async def _supports_images(model_id: str, owner: Optional[str]) -> bool:
     try:
         url, headers, model, _tr = await asyncio.to_thread(gw.resolve, model_id, owner)
         u = urlparse(url)
-        async with httpx.AsyncClient(timeout=10) as c:
-            r = await c.post(f"{u.scheme}://{u.netloc}/api/show", headers=headers, json={"model": model})
-        if r.status_code == 200 and isinstance(r.json().get("capabilities"), list):
-            ok = "vision" in r.json()["capabilities"]
+        if u.scheme in ("http", "https"):
+            async with httpx.AsyncClient(timeout=10) as c:
+                r = await c.post(f"{u.scheme}://{u.netloc}/api/show", headers=headers, json={"model": model})
+                if r.status_code == 200 and isinstance(r.json().get("capabilities"), list):
+                    ok = "vision" in r.json()["capabilities"]
+                else:
+                    # llama-server (llama.cpp): a model loaded without its vision projector cannot take an image
+                    r = await c.get(f"{u.scheme}://{u.netloc}/props", headers=headers)
+                    mods = r.json().get("modalities") if r.status_code == 200 else None
+                    if isinstance(mods, dict) and "vision" in mods:
+                        ok = bool(mods["vision"])
     except Exception:
         pass
     _vision[model_id] = ok
@@ -645,45 +723,149 @@ async def classify(cfg: Dict, owner: Optional[str], text: str, complete: Complet
 
 # ── images for a model that cannot read them ──────────────────────────────
 
+DESCRIBE_PROMPT = (
+    "Describe this image for someone who cannot see it, so they can answer the question below. First a detailed "
+    "description: what it is, its layout and every detail that matters. Then a line \"Visible text:\" followed by "
+    "a verbatim transcript of all the text in it (code, numbers, labels, error messages), copied exactly, line by "
+    "line, or \"none\". Do not guess at anything you cannot read.")
+OCR_MAX_BYTES = 20 * 1024 * 1024
+OCR_TIMEOUT_S = 30
+
+
+def _tesseract() -> Optional[str]:
+    """The tesseract binary, when it is installed (it is never installed by Odysseus)."""
+    import shutil
+    return shutil.which("tesseract")
+
+
+def _ocr_sync(url: str) -> str:
+    import base64
+    import subprocess
+    exe = _tesseract()
+    if not exe or not url.startswith("data:") or "," not in url:
+        raise RuntimeError("no OCR for this image")
+    head, data = url.split(",", 1)
+    raw = base64.b64decode(data) if ";base64" in head else data.encode()
+    if len(raw) > OCR_MAX_BYTES:
+        raise RuntimeError("image too large for OCR")
+    r = subprocess.run([exe, "stdin", "stdout"], input=raw, capture_output=True, timeout=OCR_TIMEOUT_S)
+    if r.returncode != 0:
+        raise RuntimeError("tesseract failed")
+    return r.stdout.decode("utf-8", "replace").strip()
+
+
+async def _ocr(url: str) -> str:
+    """The text in an image (data: URLs only), read by tesseract in a thread."""
+    return await asyncio.to_thread(_ocr_sync, url)
+
+
 async def describe_images(cfg: Dict, owner: Optional[str], messages: List[Dict], complete: Complete) -> Tuple[List[Dict], int, int]:
-    """(messages with each image replaced by a text description, images, newly described)."""
+    """(messages with each image replaced by a text description, images, newly described).
+
+    Each image becomes ``[image N (ref R), described by <describer>: <description and its visible text>]``; R names
+    the image by its bytes. Descriptions are cached by image and question, so a client that sends the whole
+    conversation again on every step gets them from the cache. At most ``max_images`` new images are described per
+    request (the newest; the same image twice is described once); the others get a note. When the describer cannot
+    answer, tesseract reads the text, if it is installed and ``ocr_fallback`` is on."""
     cache = _desc_cache()
-    out, n, fresh = [], 0, 0
-    for m in messages:
-        c = m.get("content")
-        if not isinstance(c, list) or not any(isinstance(p, dict) and p.get("type") == "image_url" for p in c):
-            out.append(m)
+    describer = str(cfg.get("describer") or "")
+    try:
+        limit = max(0, int(cfg.get("max_images", 4)))
+    except (TypeError, ValueError):
+        limit = 4
+    found = []          # (message index, url, key), in order
+    for mi, m in enumerate(messages):
+        c = m.get("content") if isinstance(m, dict) else None
+        if not isinstance(c, list):
             continue
         question = _text_of(c)[:1500]
+        for p in c:
+            if _is_image(p):
+                url = image_url_of(p)
+                key = hashlib.sha256(url.encode()).hexdigest()[:32] + ":" + hashlib.sha256(question.encode()).hexdigest()[:8]
+                found.append((mi, url, key, question))
+    if not found:
+        return messages, 0, 0
+    allowed, seen = set(), set()
+    for _mi, url, key, _q in reversed(found):
+        if key in cache or key in seen or not url:
+            continue
+        seen.add(key)
+        if len(allowed) < limit:
+            allowed.add(key)
+    fresh: Dict[str, str] = {}
+    texts: List[str] = []
+    for n, (_mi, url, key, question) in enumerate(found, 1):
+        ref = image_ref(url)
+        text = cache.get(key) or fresh.get(key)
+        if text is not None:
+            texts.append(f"[image {n} (ref {ref}), described by {describer}: {text}]")
+            continue
+        if not url:
+            texts.append(f"[image {n}: an image with no data, not described]")
+            continue
+        if key not in allowed:
+            texts.append(f"[image {n} (ref {ref}): not described, more than {limit} new images in one request]")
+            continue
+        try:
+            if not describer:
+                raise RuntimeError("no describer is set")
+            if describer in disabled_models(cfg):
+                raise RuntimeError("the describer is turned off for auto")
+            said = await complete(describer, [{"role": "user", "content": [
+                {"type": "text", "text": DESCRIBE_PROMPT + (f"\n\nThe question: {question}" if question else "")},
+                {"type": "image_url", "image_url": {"url": url}}]}], owner, 1200)
+            said = re.sub(r"<think>.*?</think>", "", said or "", flags=re.S).strip() or "(no description)"
+            fresh[key] = said
+            texts.append(f"[image {n} (ref {ref}), described by {describer}: {said}]")
+        except Exception as e:
+            note = f"(the image could not be described: {type(e).__name__})"
+            if cfg.get("ocr_fallback", True) and _tesseract():
+                try:
+                    ocr = await _ocr(url)
+                    texts.append(f"[image {n} (ref {ref}), no description; text read by OCR: {ocr or '(no text found)'}]")
+                    continue
+                except Exception:
+                    pass
+            texts.append(f"[image {n} (ref {ref}), described by {describer}: {note}]")
+    out, k = [], 0
+    for m in messages:
+        c = m.get("content") if isinstance(m, dict) else None
+        if not isinstance(c, list) or not any(_is_image(p) for p in c):
+            out.append(m)
+            continue
         parts = []
         for p in c:
-            if not (isinstance(p, dict) and p.get("type") == "image_url"):
+            if _is_image(p):
+                parts.append({"type": "text", "text": texts[k]})
+                k += 1
+            else:
                 parts.append(p)
-                continue
-            n += 1
-            url = str((p.get("image_url") or {}).get("url") or "")
-            key = hashlib.sha256(url.encode()).hexdigest()[:32] + ":" + hashlib.sha256(question.encode()).hexdigest()[:8]
-            text = cache.get(key)
-            if text is None:
-                try:
-                    if cfg["describer"] in disabled_models(cfg):
-                        raise RuntimeError("the describer is turned off for auto")
-                    text = await complete(cfg["describer"], [{"role": "user", "content": [
-                        {"type": "text", "text": (
-                            "Describe this image for someone who cannot see it, so they can answer the question below. "
-                            "Copy any text, code, numbers and error messages in it exactly. Be complete but concise."
-                            + (f"\n\nThe question: {question}" if question else ""))},
-                        {"type": "image_url", "image_url": {"url": url}}]}], owner, 900)
-                    text = re.sub(r"<think>.*?</think>", "", text or "", flags=re.S).strip() or "(no description)"
-                    cache[key] = text
-                    fresh += 1
-                except Exception as e:
-                    text = f"(the image could not be described: {type(e).__name__})"
-            parts.append({"type": "text", "text": f"[image {n}, described by {cfg['describer']}: {text}]"})
         out.append({**m, "content": parts})
     if fresh:
-        _desc_save(cache)
-    return out, n, fresh
+        _desc_save(fresh)
+    return out, len(found), len(fresh)
+
+
+async def relay_images(payload: Dict, owner: Optional[str], complete: Complete,
+                       supports_images=None) -> Tuple[Dict, Optional[Dict]]:
+    """For a model asked for by name (not auto): (the payload, with its images described when the model cannot read
+    them, what was done or None). Only when ``describe_images`` and ``describe_direct`` are on and the model is known
+    not to read images (a server that does not say is trusted to); never raises for a describing problem."""
+    messages = payload.get("messages") or []
+    if not _images_in(messages):
+        return payload, None
+    cfg = config()
+    if not (cfg.get("describe_images", True) and cfg.get("describe_direct", True)):
+        return payload, None
+    model_id = str(payload.get("model") or "")
+    supports_images = supports_images or (lambda mid: _supports_images(mid, owner))
+    if await supports_images(model_id):
+        return payload, None
+    out, n, fresh = await describe_images(cfg, owner, messages, complete)
+    info = {"images": n, "described": fresh, "reason": f"{n} image(s) described by {cfg.get('describer')}"}
+    logger.info("gateway: %s cannot read images; %s (%d new)", model_id, info["reason"], fresh)
+    return dict(payload, messages=out), info
 
 
 # ── the decision ──────────────────────────────────────────────────────────
@@ -881,7 +1063,7 @@ async def route(payload: Dict, owner: Optional[str], complete: Complete, embed=N
                     "described": 0, "reason": "; ".join(reason), "session": session, "parent": parent, **error}
         _log(decision)
         return out, decision
-    if images and not await supports_images(model):
+    if images and cfg.get("describe_images", True) and not await supports_images(model):
         out["messages"], images, described = await describe_images(cfg, owner, messages, complete)
         reason.append(f"{images} image(s) described by {cfg['describer']}")
     decision = {"at": round(now, 3), "conversation": key[:12], "model": model, "route": used, "level": level,

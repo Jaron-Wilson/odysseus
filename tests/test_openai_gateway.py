@@ -285,6 +285,38 @@ def test_auto_is_listed_and_routed_to_the_model_the_router_picks(client, monkeyp
     assert r.status_code == 200 and r.headers["x-odysseus-route"].startswith("local-ollama:qwen3:8b")
 
 
+def test_a_model_asked_for_by_name_that_cannot_read_images_gets_them_described(client, monkeypatch, tmp_path):
+    """Not only auto: a text-only model named in the request gets each image as a description (gateway_router
+    relay_images), and the response says so in X-Odysseus-Images. A model that reads images gets them as sent."""
+    import src.constants as const
+    from src import gateway_router as router
+    monkeypatch.setattr(const, "DATA_DIR", str(tmp_path))
+    asked = []
+
+    async def sees(model_id, owner):
+        asked.append(model_id)
+        return model_id != "local-ollama:qwen3:8b"
+
+    async def describer(model_id, messages, owner, max_tokens):
+        return "a terminal; Visible text: KeyError: x"
+    monkeypatch.setattr(router, "_supports_images", sees)
+    monkeypatch.setattr(routes, "_complete", describer)
+    up = Upstream()
+    client.mk(up)
+    msg = {"role": "user", "content": [{"type": "text", "text": "what does it say?"},
+                                       {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}]}
+    r = client.post("/v1/chat/completions", headers={"x-test-scopes": "chat"},
+                    json={"model": "local-ollama:qwen3:8b", "messages": [msg]})
+    assert r.status_code == 200 and "described by" in r.headers["x-odysseus-images"]
+    sent = up.seen[-1][2]["messages"][0]["content"]
+    assert sent[1]["type"] == "text" and "KeyError: x" in sent[1]["text"] and "AAAA" not in json.dumps(sent)
+    r = client.post("/v1/chat/completions", headers={"x-test-scopes": "chat"},
+                    json={"model": "openrouter:openai/gpt-4o", "messages": [msg]})
+    assert r.status_code == 200 and "x-odysseus-images" not in r.headers
+    assert up.seen[-1][2]["messages"][0]["content"][1]["type"] == "image_url"
+    assert asked == ["local-ollama:qwen3:8b", "openrouter:openai/gpt-4o"]
+
+
 def test_gateway_is_exempt_from_the_45_second_request_limit():
     """A model can take longer than 45s to send its first byte (loading, reading a long prompt); app.py's hard request
     timeout must not cut /v1 requests off. Read from the source so the test does not have to boot the whole app."""
