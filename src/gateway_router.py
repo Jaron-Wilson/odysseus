@@ -580,13 +580,36 @@ def context_of(cfg: Dict, model_id: str) -> Optional[int]:
 Complete = Callable[[str, List[Dict], Optional[str], int], Awaitable[str]]
 
 
+# An embeddings endpoint that cannot be reached (the PC asleep, Ollama stopped) used to cost every auto request a
+# 60 second connect timeout before routing. Connecting gets a few seconds, and an endpoint that fails to connect is
+# skipped for a few minutes, so auto routes straight to the strong model meanwhile.
+EMBED_CONNECT_S = 4.0
+EMBED_DOWN_S = 300.0
+_embed_down_until: Dict[str, float] = {}
+
+
+class EmbeddingsDown(RuntimeError):
+    pass
+
+
 async def _embed(cfg: Dict, owner: Optional[str], texts: List[str]) -> List[List[float]]:
     """Embeddings from the endpoint that serves cfg["embed_via"], Ollama native or OpenAI-style."""
     import httpx
     from src import openai_gateway as gw
+    via = str(cfg.get("embed_via"))
+    if time.monotonic() < _embed_down_until.get(via, 0.0):
+        raise EmbeddingsDown("embeddings endpoint did not connect recently, skipped")
     url, headers, _model, _tr = await asyncio.to_thread(gw.resolve, cfg["embed_via"], owner)
     texts = [str(cfg.get("embed_prefix") or "") + t for t in texts]
-    async with httpx.AsyncClient(timeout=60) as c:
+    try:
+        return await _embed_post(httpx, url, headers, cfg, texts)
+    except (httpx.ConnectError, httpx.ConnectTimeout):
+        _embed_down_until[via] = time.monotonic() + EMBED_DOWN_S
+        raise
+
+
+async def _embed_post(httpx, url: str, headers: Dict, cfg: Dict, texts: List[str]) -> List[List[float]]:
+    async with httpx.AsyncClient(timeout=httpx.Timeout(60.0, connect=EMBED_CONNECT_S)) as c:
         if url.endswith("/chat/completions"):
             r = await c.post(url[: -len("/chat/completions")] + "/embeddings", headers=headers,
                              json={"model": cfg["embed_model"], "input": texts})

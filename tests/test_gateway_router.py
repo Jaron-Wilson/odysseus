@@ -539,3 +539,34 @@ def test_one_model_for_every_route_keeps_its_tools(monkeypatch):
     monkeypatch.setitem(R.DEFAULTS, "strong", same)
     (out, d), _ = run({**chat({"role": "user", "content": "chat: what does git stash pop do?"}), **TOOLS})
     assert out["model"] == same and out["tools"] and out["tool_choice"] == "auto"
+
+
+def test_an_embeddings_endpoint_that_does_not_connect_is_skipped_for_a_while(monkeypatch):
+    """A dead embeddings endpoint costs one short connect attempt, then auto skips it instead of waiting each time."""
+    import httpx
+    from src import openai_gateway as gw
+    R._embed_down_until.clear()
+    monkeypatch.setattr(gw, "resolve", lambda model, owner: ("http://pc.invalid:11434/api/chat", {}, "m", None))
+    calls = []
+
+    async def no_connect(httpx_mod, url, headers, cfg, texts):
+        calls.append(url)
+        raise httpx.ConnectTimeout("no route")
+
+    monkeypatch.setattr(R, "_embed_post", no_connect)
+    cfg = {"embed_via": "desktop-jaron:qwen3:8b", "embed_model": "e"}
+    with pytest.raises(httpx.ConnectTimeout):
+        asyncio.run(R._embed(cfg, "jaron", ["hi"]))
+    with pytest.raises(R.EmbeddingsDown):
+        asyncio.run(R._embed(cfg, "jaron", ["hi again"]))
+    assert len(calls) == 1
+    # after the quiet period it is tried again
+    R._embed_down_until["desktop-jaron:qwen3:8b"] = 0.0
+    with pytest.raises(httpx.ConnectTimeout):
+        asyncio.run(R._embed(cfg, "jaron", ["later"]))
+    assert len(calls) == 2
+    R._embed_down_until.clear()
+
+
+def test_embeddings_connect_quickly():
+    assert R.EMBED_CONNECT_S <= 5
