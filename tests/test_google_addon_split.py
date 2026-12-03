@@ -70,3 +70,23 @@ def test_disconnect_keeps_the_grant_when_the_add_on_is_installed(conn, monkeypat
     monkeypatch.setattr(connection, "_addon_installed", lambda: True)
     asyncio.run(connection.disconnect("ann"))
     assert revoked == [] and connection.load("ann") == {}
+
+
+def test_connect_asks_only_for_its_own_scopes(conn, monkeypatch):
+    """include_granted_scopes would pull in every scope this OAuth client
+    ever got (YouTube from other apps, drive.file from the add-on), and Google
+    refuses youtube with drive.file in one request."""
+    import urllib.parse
+    from src import google_oauth
+    connection, _ = conn
+    monkeypatch.setattr(google_oauth, "client_config",
+                        lambda: {"configured": True, "client_id": "cid", "client_secret": "s"})
+    monkeypatch.setattr(google_oauth, "redirect_uri", lambda request: "https://x/cb")
+    monkeypatch.setattr(google_oauth, "remember_state", lambda state, payload: None)
+    url = connection.connect_url(None, "ann", ["calendar"])
+    q = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)
+    assert "include_granted_scopes" not in q
+    scopes = q["scope"][0].split()
+    assert "https://www.googleapis.com/auth/calendar.events" in scopes
+    assert not [s for s in scopes if "youtube" in s or "drive" in s]
+    assert q["access_type"] == ["offline"] and q["prompt"] == ["consent"]

@@ -7,12 +7,18 @@ It uses the server's Google OAuth client (src/google_oauth.py, the one Sign
 in with Google uses) and comes back through the same callback,
 /api/auth/google/callback, with access_type=offline so there is a refresh
 token. Turning a product on asks Google for that product's scopes plus the
-scopes of every product already on, with include_granted_scopes=true
-(incremental authorization). Asking again for the ones already on costs
-nothing, and on Google's granular consent screen, which lists every scope
-with its own checkbox, it puts them in front of the user together: one that
-was unticked, or one Google dropped, is granted again instead of silently
-going missing.
+scopes of every product already on. Asking again for the ones already on
+costs nothing, and on Google's granular consent screen, which lists every
+scope with its own checkbox, it puts them in front of the user together: one
+that was unticked, or one Google dropped, is granted again instead of
+silently going missing.
+
+It does NOT send include_granted_scopes. That makes Google add every scope
+the OAuth client was ever granted on that account, and the same client is
+used by other apps and by the Google add-on (YouTube uploads, drive.file).
+Google then refused the whole request with "scopes that cannot be requested
+together" (youtube with drive.file). Listing the products already on, as
+above, already keeps what this connection needs.
 
 What the grant really holds is asked of Google, not trusted from the token
 response: after a connect, and when Settings > Google loads (cached for
@@ -248,7 +254,7 @@ def connect_url(request, user: Optional[str], products: List[str]) -> str:
         # time, even for an account that connected before.
         access_type="offline",
         prompt="consent",
-        include_granted_scopes="true",
+        # No include_granted_scopes: see the module docstring.
     )
 
 
