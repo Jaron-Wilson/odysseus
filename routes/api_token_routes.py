@@ -33,11 +33,15 @@ ALLOWED_SCOPES = {
     # The "Ask Odysseus" browser extension's side panel: /api/ext/* only
     # (routes/ext_routes.py), as its owner.
     "ext",
+    # Deep research for LLM agents and scripts: /api/v1/research/* only
+    # (routes/research_api_routes.py), as its owner.
+    "research",
 }
 TOKEN_PROFILES = {
     "chat": ["chat"],
     "codex_todos": ["todos:read", "todos:write"],
     "codex_email_drafts": ["email:read", "email:draft", "documents:read", "documents:write"],
+    "deep_research": ["research"],
 }
 
 

@@ -146,6 +146,102 @@ def _resolve_endpoint_runtime(ep, owner=None, model: Optional[str] = None):
     return build_chat_url(base), ep_model, build_headers(api_key, base)
 
 
+async def launch_research(
+    research_handler,
+    user: str,
+    *,
+    query: str,
+    max_rounds: int = 0,
+    endpoint_id: Optional[str] = None,
+    model: Optional[str] = None,
+    max_time: int = 300,
+    search_provider: Optional[str] = None,
+    category: Optional[str] = None,
+    extraction_timeout: Optional[int] = None,
+    extraction_concurrency: Optional[int] = None,
+    origin_session: Optional[str] = None,
+) -> dict:
+    """Pick the model for `user` and start a research job owned by them.
+
+    Shared by the web panel (/api/research/start) and the token API
+    (routes/research_api_routes.py). The caller has already checked who
+    `user` is and that they may use research; every endpoint lookup here is
+    scoped to `user`, so nobody can run on another user's model or key.
+    Returns {"session_id", "status", "query", "model"}.
+    """
+    session_id = f"rp-{uuid.uuid4().hex[:12]}"
+
+    if endpoint_id:
+        from src.database import SessionLocal
+        db = SessionLocal()
+        try:
+            # Owner-scoped: never resolve another user's private endpoint
+            # (and its decrypted api_key / internal base_url). A scoped miss
+            # reads as 404 so the endpoint's existence isn't revealed.
+            ep = _owned_enabled_endpoint(db, user, endpoint_id)
+            if not ep:
+                raise HTTPException(404, "Endpoint not found or disabled")
+            resolved = _resolve_endpoint_runtime(ep, owner=user, model=model)
+            if not resolved:
+                raise HTTPException(400, "Endpoint is not configured with a usable model.")
+            ep_url, ep_model, ep_headers = resolved
+        finally:
+            db.close()
+    else:
+        ep_url, ep_model, ep_headers = resolve_endpoint("research", owner=user)
+        if not ep_url:
+            ep_url, ep_model, ep_headers = resolve_endpoint("utility", owner=user)
+        # When neither research nor utility is configured, use the user's
+        # configured DEFAULT model (default_endpoint_id/default_model) rather
+        # than arbitrarily grabbing the first enabled endpoint's first model
+        # (which surfaced gpt-3.5). "Default" should mean the default model.
+        if not ep_url:
+            ep_url, ep_model, ep_headers = resolve_endpoint("default", owner=user)
+        if not ep_url:
+            ep_url, ep_model, ep_headers = resolve_endpoint("chat", owner=user)
+        if not ep_url:
+            from src.database import SessionLocal
+            db = SessionLocal()
+            try:
+                # Owner-scoped first-enabled fallback: the caller's own rows
+                # + legacy null-owner shared rows only — never borrow another
+                # user's private endpoint/api_key. Same fix as the
+                # /api/v1/chat fallback (webhook_routes._first_enabled_endpoint).
+                ep = _owned_enabled_endpoint(db, user)
+                if ep:
+                    resolved = _resolve_endpoint_runtime(ep, owner=user)
+                    if resolved:
+                        ep_url, ep_model, ep_headers = resolved
+            finally:
+                db.close()
+        if not ep_url:
+            raise HTTPException(400, "No endpoints configured. Add one in Settings first.")
+        if model:
+            ep_model, _model_note = await _checked_model(
+                ep_url, ep_headers, model, ep_model)
+            if _model_note:
+                logger.warning("research/start: %s", _model_note)
+
+    # max_rounds=0 → "Auto", let AI decide; pass 20 as the safety cap.
+    effective_max_rounds = max_rounds if max_rounds > 0 else 20
+    research_handler.start_research(
+        session_id=session_id,
+        query=query,
+        llm_endpoint=ep_url,
+        llm_model=ep_model,
+        max_time=max_time,
+        llm_headers=ep_headers,
+        max_rounds=effective_max_rounds,
+        search_provider=search_provider or None,
+        category=category or None,
+        extraction_timeout=extraction_timeout,
+        extraction_concurrency=extraction_concurrency,
+        owner=user,
+        origin_session=(origin_session or "").strip(),
+    )
+    return {"session_id": session_id, "status": "running", "query": query, "model": ep_model}
+
+
 def setup_research_routes(research_handler, session_manager=None) -> APIRouter:
     router = APIRouter(tags=["research"])
 
@@ -442,77 +538,20 @@ def setup_research_routes(research_handler, session_manager=None) -> APIRouter:
                     except Exception:
                         pass
                 user = tool_owner
-        session_id = f"rp-{uuid.uuid4().hex[:12]}"
-
-        if body.endpoint_id:
-            from src.database import SessionLocal
-            db = SessionLocal()
-            try:
-                # Owner-scoped: never resolve another user's private endpoint
-                # (and its decrypted api_key / internal base_url). A scoped miss
-                # reads as 404 so the endpoint's existence isn't revealed.
-                ep = _owned_enabled_endpoint(db, user, body.endpoint_id)
-                if not ep:
-                    raise HTTPException(404, "Endpoint not found or disabled")
-                resolved = _resolve_endpoint_runtime(ep, owner=user, model=body.model)
-                if not resolved:
-                    raise HTTPException(400, "Endpoint is not configured with a usable model.")
-                ep_url, ep_model, ep_headers = resolved
-            finally:
-                db.close()
-        else:
-            ep_url, ep_model, ep_headers = resolve_endpoint("research", owner=user)
-            if not ep_url:
-                ep_url, ep_model, ep_headers = resolve_endpoint("utility", owner=user)
-            # When neither research nor utility is configured, use the user's
-            # configured DEFAULT model (default_endpoint_id/default_model) rather
-            # than arbitrarily grabbing the first enabled endpoint's first model
-            # (which surfaced gpt-3.5). "Default" should mean the default model.
-            if not ep_url:
-                ep_url, ep_model, ep_headers = resolve_endpoint("default", owner=user)
-            if not ep_url:
-                ep_url, ep_model, ep_headers = resolve_endpoint("chat", owner=user)
-            if not ep_url:
-                from src.database import SessionLocal
-                db = SessionLocal()
-                try:
-                    # Owner-scoped first-enabled fallback: the caller's own rows
-                    # + legacy null-owner shared rows only — never borrow another
-                    # user's private endpoint/api_key. Same fix as the
-                    # /api/v1/chat fallback (webhook_routes._first_enabled_endpoint).
-                    ep = _owned_enabled_endpoint(db, user)
-                    if ep:
-                        resolved = _resolve_endpoint_runtime(ep, owner=user)
-                        if resolved:
-                            ep_url, ep_model, ep_headers = resolved
-                finally:
-                    db.close()
-            if not ep_url:
-                raise HTTPException(400, "No endpoints configured. Add one in Settings first.")
-            if body.model:
-                ep_model, _model_note = await _checked_model(
-                    ep_url, ep_headers, body.model, ep_model)
-                if _model_note:
-                    logger.warning("research/start: %s", _model_note)
-
-        # max_rounds=0 → "Auto", let AI decide; pass 20 as the safety cap.
-        effective_max_rounds = body.max_rounds if body.max_rounds > 0 else 20
-        research_handler.start_research(
-            session_id=session_id,
+        started = await launch_research(
+            research_handler, user,
             query=body.query,
-            llm_endpoint=ep_url,
-            llm_model=ep_model,
+            max_rounds=body.max_rounds,
+            endpoint_id=body.endpoint_id,
+            model=body.model,
             max_time=body.max_time,
-            llm_headers=ep_headers,
-            max_rounds=effective_max_rounds,
-            search_provider=body.search_provider or None,
-            category=body.category or None,
+            search_provider=body.search_provider,
+            category=body.category,
             extraction_timeout=body.extraction_timeout,
             extraction_concurrency=body.extraction_concurrency,
-            owner=user,
-            origin_session=(body.origin_session or "").strip(),
+            origin_session=body.origin_session,
         )
-        return {"session_id": session_id, "status": "running", "query": body.query}
+        return {k: started[k] for k in ("session_id", "status", "query")}
 
     @router.get("/api/research/stream/{session_id}")
     async def research_stream(session_id: str, request: Request):

@@ -138,6 +138,7 @@ _TIMEOUT_EXEMPT_PREFIXES = (
     "/api/chat",            # streaming
     "/api/shell/stream",    # SSE
     "/api/research",        # multi-minute jobs
+    "/api/v1/research",     # deep research for LLM agents: ?wait= holds a report call up to 300 s
     "/api/model/download",  # tmux setup may run pip installs
     "/api/model/probe",     # SSE; iterates models with up to 8s timeout each
     "/api/model-endpoints", # /probe sub-route also iterates models
@@ -441,6 +442,12 @@ if AUTH_ENABLED:
                         if ext_token_fenced(matched_scopes, path):
                             return JSONResponse(status_code=403,
                                                 content={"error": "This token only works for /api/ext"})
+                        # A token scoped only "research" (deep research for LLM
+                        # agents) reaches /api/v1/research and nothing else.
+                        from core.middleware import research_token_fenced
+                        if research_token_fenced(matched_scopes, path):
+                            return JSONResponse(status_code=403,
+                                                content={"error": "This token only works for /api/v1/research"})
                         request.state.current_user = "api"
                         request.state.api_token = True
                         request.state.api_token_id = matched_id
@@ -684,6 +691,10 @@ app.include_router(setup_chat_routes(
 # Research (background deep-research tasks)
 from routes.research_routes import setup_research_routes
 app.include_router(setup_research_routes(research_handler, session_manager=session_manager))
+# Deep research for programs and LLM agents: API tokens with the "research"
+# scope, acting as their owner (routes/research_api_routes.py).
+from routes.research_api_routes import setup_research_api_routes
+app.include_router(setup_research_api_routes(research_handler))
 
 # The service worker must be served from the root to get root scope. Mounted
 # under /static it is confined to /static/, so it never controls the app at /
