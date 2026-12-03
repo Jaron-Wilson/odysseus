@@ -266,12 +266,18 @@ if AUTH_ENABLED:
     _token_cache: dict = {}
     _token_cache_lock = _asyncio.Lock()
     _token_cache_dirty = True
+    TOKEN_MISS_REFRESH_S = 10.0
+    TOKEN_CACHE_MAX_AGE_S = 60.0
+    _token_miss_refresh = [0.0]
+    _token_cache_loaded = [0.0]
 
     def _token_cache_invalidate():
         nonlocal_dict = app.state.__dict__
         nonlocal_dict["_token_cache_dirty"] = True
     app.state.invalidate_token_cache = _token_cache_invalidate
     app.state._token_cache = _token_cache
+    app.state._token_cache_loaded = _token_cache_loaded
+    app.state._token_miss_refresh = _token_miss_refresh
     app.state._token_cache_dirty = True
 
     def _refresh_token_cache():
@@ -297,6 +303,7 @@ if AUTH_ENABLED:
         _token_cache.clear()
         _token_cache.update(new_map)
         app.state._token_cache_dirty = False
+        _token_cache_loaded[0] = time.monotonic()
 
     # Headers that prove a request was forwarded by a proxy/tunnel (cloudflared,
     # nginx, Caddy, Tailscale Funnel, …). cloudflared connects to the app FROM
@@ -387,11 +394,22 @@ if AUTH_ENABLED:
                     return auth_error_response(request, 401, "Invalid API token")
                 prefix = raw_token[:8]
                 try:
+                    if time.monotonic() - _token_cache_loaded[0] > TOKEN_CACHE_MAX_AGE_S:
+                        # Tokens revoked outside this process (scripts/odysseus-token) stop working within a minute.
+                        app.state._token_cache_dirty = True
                     if app.state._token_cache_dirty:
                         async with _token_cache_lock:
                             if app.state._token_cache_dirty:
                                 await _asyncio.to_thread(_refresh_token_cache)
                     candidates = list(_token_cache.get(prefix, ()))
+                    if not candidates and time.monotonic() - _token_miss_refresh[0] > TOKEN_MISS_REFRESH_S:
+                        # A token made outside this process (scripts/ody-token) is not in the cache yet. Re-read
+                        # the table, at most once every TOKEN_MISS_REFRESH_S, so unknown tokens cannot force a DB
+                        # read per request.
+                        _token_miss_refresh[0] = time.monotonic()
+                        async with _token_cache_lock:
+                            await _asyncio.to_thread(_refresh_token_cache)
+                        candidates = list(_token_cache.get(prefix, ()))
                     matched_id = None
                     matched_owner = None
                     matched_scopes = []
