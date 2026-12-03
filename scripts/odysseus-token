@@ -1,0 +1,209 @@
+#!/usr/bin/env python3
+"""odysseus-token: create, list and revoke Odysseus API tokens from the shell.
+
+The same tokens as Settings > API tokens, with the same scopes and profiles.
+A new token is printed once; only its bcrypt hash is stored. A running
+Odysseus picks a new token up on its first use (the auth middleware re-reads
+the token table when it sees an unknown token), so no restart is needed.
+
+    odysseus-token create NAME --scopes chat            # print the new token once
+    odysseus-token create NAME --profile <profile>      # a preset scope set
+    odysseus-token list                                 # last used, used by, requests
+    odysseus-token list --unused-days 30                # only tokens idle 30+ days
+    odysseus-token revoke ID                            # turn a token off (kept, inactive)
+    odysseus-token scopes                               # allowed scopes and profiles
+
+"Used by" comes from the gateway usage log (data/gateway_usage.db): the
+clients (User-Agent names) that sent /v1 requests with the token. Tokens used
+only for non-gateway API routes show a last-used time but no clients.
+"""
+
+from __future__ import annotations
+import os, sys
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "_lib"))
+from cli import quiet_logs, emit, fail, run, REPO_ROOT as _REPO_ROOT
+quiet_logs()
+
+import argparse, secrets, sqlite3, time, uuid
+from datetime import datetime, timedelta, timezone
+
+
+def _utcnow() -> datetime:
+    return datetime.now(timezone.utc).replace(tzinfo=None)
+
+try:
+    import bcrypt
+    from core.database import SessionLocal, ApiToken, DATA_DIR
+    from core.auth import AuthManager, normalize_known_username
+    from routes.api_token_routes import ALLOWED_SCOPES, MAX_NAME_LEN, TOKEN_PROFILES, _normalize_scopes
+    quiet_logs()
+except ModuleNotFoundError as e:
+    sys.stderr.write(f"error: {e}\nhint: run from the repo root with the Odysseus venv active.\n")
+    sys.exit(2)
+
+
+def _users() -> dict:
+    try:
+        return AuthManager().users or {}
+    except Exception:
+        return {}
+
+
+def _owner(name: str | None) -> str:
+    users = _users()
+    if name:
+        key = normalize_known_username(users, name)
+        if not key:
+            fail(f"unknown user {name!r}; known: {', '.join(sorted(users)) or 'none'}")
+        return key
+    if len(users) == 1:
+        return next(iter(users))
+    fail("several users exist; pass --owner NAME")
+
+
+def _usage_by_token_name() -> dict:
+    """token name -> {clients: {client: count}, requests, last_ts} from the gateway usage log."""
+    path = os.environ.get("ODYSSEUS_GATEWAY_USAGE_DB") or os.path.join(str(DATA_DIR), "gateway_usage.db")
+    out: dict = {}
+    if not os.path.exists(path):
+        return out
+    try:
+        con = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5)
+        rows = con.execute(
+            "SELECT token_name, COALESCE(NULLIF(client, ''), '?'), COUNT(*), MAX(ts) "
+            "FROM gateway_requests WHERE token_name IS NOT NULL AND token_name != '' "
+            "GROUP BY token_name, client").fetchall()
+        con.close()
+    except sqlite3.Error:
+        return out
+    for name, client, n, last in rows:
+        u = out.setdefault(name, {"clients": {}, "requests": 0, "last_ts": 0.0})
+        u["clients"][client] = u["clients"].get(client, 0) + n
+        u["requests"] += n
+        u["last_ts"] = max(u["last_ts"], last or 0.0)
+    return out
+
+
+def _ago(dt: datetime | None) -> str:
+    if not dt:
+        return "never"
+    s = (_utcnow() - dt).total_seconds()
+    for unit, size in (("d", 86400), ("h", 3600), ("m", 60)):
+        if s >= size:
+            return f"{int(s // size)}{unit} ago"
+    return "just now"
+
+
+def cmd_scopes(args):
+    emit({"allowed_scopes": sorted(ALLOWED_SCOPES), "profiles": TOKEN_PROFILES}, args)
+
+
+def cmd_create(args):
+    name = (args.name or "").strip()[:MAX_NAME_LEN]
+    if not name:
+        fail("a token name is required")
+    try:
+        scopes = _normalize_scopes(args.scopes, args.profile)
+    except Exception as e:  # HTTPException from the route helper
+        fail(getattr(e, "detail", None) or str(e))
+    owner = _owner(args.owner)
+    raw = "ody_" + secrets.token_urlsafe(32)
+    tid = str(uuid.uuid4())[:8]
+    db = SessionLocal()
+    try:
+        if db.query(ApiToken).filter(ApiToken.name == name, ApiToken.is_active == True).first():  # noqa: E712
+            fail(f"an active token named {name!r} already exists; revoke it or pick another name")
+        db.add(ApiToken(id=tid, owner=owner, name=name,
+                        token_hash=bcrypt.hashpw(raw.encode(), bcrypt.gensalt()).decode(),
+                        token_prefix=raw[:8], scopes=",".join(scopes), is_active=True))
+        db.commit()
+    finally:
+        db.close()
+    sys.stderr.write("Copy this token now: it is shown only once.\n")
+    emit({"id": tid, "name": name, "owner": owner, "scopes": scopes, "token": raw}, args)
+
+
+def cmd_list(args):
+    usage = _usage_by_token_name()
+    db = SessionLocal()
+    try:
+        q = db.query(ApiToken)
+        if not args.all:
+            q = q.filter(ApiToken.is_active == True)  # noqa: E712
+        rows = q.order_by(ApiToken.created_at).all()
+    finally:
+        db.close()
+    out = []
+    for t in rows:
+        u = usage.get(t.name, {})
+        last = t.last_used_at
+        if u.get("last_ts"):
+            g = datetime.fromtimestamp(u["last_ts"], timezone.utc).replace(tzinfo=None)
+            last = max(last, g) if last else g
+        if args.unused_days is not None and last and _utcnow() - last < timedelta(days=args.unused_days):
+            continue
+        clients = sorted(u.get("clients", {}).items(), key=lambda kv: -kv[1])
+        out.append({
+            "id": t.id, "name": t.name, "owner": t.owner, "active": bool(t.is_active),
+            "scopes": [s for s in (t.scopes or "chat").split(",") if s],
+            "created": t.created_at.isoformat(timespec="minutes") if t.created_at else None,
+            "last_used": last.isoformat(timespec="minutes") if last else None,
+            "last_used_ago": _ago(last),
+            "used_by": [f"{c} ({n})" for c, n in clients],
+            "gateway_requests": u.get("requests", 0),
+        })
+    if args.table:
+        for r in out:
+            state = "" if r["active"] else "  (revoked)"
+            sys.stdout.write(f"{r['id']}  {r['name'][:34]:<34}  {r['last_used_ago']:<10}  "
+                             f"{','.join(r['scopes'])[:30]:<30}  {', '.join(r['used_by'])[:60]}{state}\n")
+        return
+    emit(out, args)
+
+
+def cmd_revoke(args):
+    db = SessionLocal()
+    try:
+        t = db.query(ApiToken).filter(ApiToken.id == args.id).first()
+        if not t:
+            fail(f"no token with id {args.id!r}")
+        t.is_active = False
+        db.commit()
+        name = t.name
+    finally:
+        db.close()
+    sys.stderr.write("Revoked. A running Odysseus stops accepting it within a minute.\n")
+    emit({"ok": True, "id": args.id, "name": name, "active": False}, args)
+
+
+def _build_parser():
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--pretty", action="store_true")
+    p = argparse.ArgumentParser(prog="odysseus-token", parents=[common],
+                                description="Create, list and revoke Odysseus API tokens.")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    pc = sub.add_parser("create", parents=[common], help="make a token and print it once")
+    pc.add_argument("name")
+    pc.add_argument("--scopes", help="comma separated, e.g. chat or chat,email:read")
+    pc.add_argument("--profile", help="a preset scope set (see: odysseus-token scopes)")
+    pc.add_argument("--owner", help="user the token acts as (default: the only user)")
+    pc.set_defaults(func=cmd_create)
+
+    pl = sub.add_parser("list", parents=[common], help="tokens with last used and used by")
+    pl.add_argument("--all", action="store_true", help="include revoked tokens")
+    pl.add_argument("--unused-days", type=int, help="only tokens not used for this many days (or never)")
+    pl.add_argument("--table", action="store_true", help="one line per token")
+    pl.set_defaults(func=cmd_list)
+
+    pr = sub.add_parser("revoke", parents=[common], help="turn a token off")
+    pr.add_argument("id")
+    pr.set_defaults(func=cmd_revoke)
+
+    ps = sub.add_parser("scopes", parents=[common], help="allowed scopes and profiles")
+    ps.set_defaults(func=cmd_scopes)
+    return p
+
+
+if __name__ == "__main__":
+    sys.exit(run(_build_parser()))
