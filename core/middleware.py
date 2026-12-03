@@ -93,6 +93,19 @@ def ext_token_fenced(scopes, path: str) -> bool:
     return set(scopes or []) == {"ext"} and not (path or "").startswith(EXT_PATH_PREFIX)
 
 
+RESEARCH_API_PREFIX = "/api/v1/research"
+
+
+def research_token_fenced(scopes, path: str) -> bool:
+    """True when an API token scoped only "research" (deep research for LLM
+    agents, routes/research_api_routes.py) asks for anything outside
+    /api/v1/research: other routes attribute a token to its owner, so a
+    research token must not reach them."""
+    path = path or ""
+    inside = path == RESEARCH_API_PREFIX or path.startswith(RESEARCH_API_PREFIX + "/")
+    return set(scopes or []) == {"research"} and not inside
+
+
 def auth_error_response(request, status: int, message: str) -> JSONResponse:
     """The auth middleware's JSON error, {"error": message}. On /api/ext/* it
     also carries FastAPI's usual "detail" (the extension shows it) and, for an
