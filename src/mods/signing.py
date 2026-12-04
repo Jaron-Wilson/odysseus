@@ -19,6 +19,17 @@ event it delivers, carries:
 A mod checks the signature with its own token and rejects a timestamp more
 than SKEW_S seconds away. Rotating the token rotates the key.
 
+API token callers. A request made with an Odysseus API token (not a browser
+session) that reaches a mod through its manifest's `token_scopes` is for the
+token's owner, and also carries
+
+    X-Odysseus-Scopes      the token scopes the mod serves, comma-separated
+    X-Odysseus-Scopes-Sig  hex HMAC-SHA256(key=ODYSSEUS_MOD_TOKEN,
+                               msg="v1-scopes\n<mod id>\n<user>\n<ts>\n<scopes>")
+
+so the mod knows the caller is a program limited to those scopes, not the
+user's own session. A session request never has these headers.
+
 Frame tokens (browser to core). Mod pages are shown in sandboxed iframes with
 an opaque origin, so the browser does not send the session cookie with the
 page's own requests. The page is therefore loaded under
@@ -39,6 +50,7 @@ from typing import Dict, Optional, Tuple
 SKEW_S = 300
 FRAME_TTL_S = 12 * 3600
 IDENTITY_HEADERS = ("x-odysseus-user", "x-odysseus-mod", "x-odysseus-ts", "x-odysseus-sig")
+SCOPE_HEADERS = ("x-odysseus-scopes", "x-odysseus-scopes-sig")
 
 CORE_USER = "odysseus-core"
 LOCAL_USER = "local"
@@ -65,6 +77,15 @@ def sign_identity(token: str, mod_id: str, user: str, ts: Optional[int] = None) 
     msg = f"v1\n{mod_id}\n{user}\n{ts}".encode()
     sig = hmac.new(token.encode(), msg, hashlib.sha256).hexdigest()
     return {"X-Odysseus-User": user, "X-Odysseus-Mod": mod_id, "X-Odysseus-Ts": str(ts), "X-Odysseus-Sig": sig}
+
+
+def sign_scopes(token: str, mod_id: str, user: str, ts: str, scopes) -> Dict[str, str]:
+    """The headers telling a mod that the caller is an API token with `scopes`
+    (see the module doc). `ts` is the X-Odysseus-Ts of the same request."""
+    joined = ",".join(sorted(scopes))
+    msg = f"v1-scopes\n{mod_id}\n{user}\n{ts}\n{joined}".encode()
+    sig = hmac.new(token.encode(), msg, hashlib.sha256).hexdigest()
+    return {"X-Odysseus-Scopes": joined, "X-Odysseus-Scopes-Sig": sig}
 
 
 def verify_identity(token: str, headers, now: Optional[float] = None) -> Optional[str]:

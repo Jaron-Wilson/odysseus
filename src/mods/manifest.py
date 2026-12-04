@@ -16,7 +16,8 @@ MANIFEST_FILE = "odysseus-mod.json"
 
 # The mod API version this core speaks. A manifest's `min_core` is compared
 # against it, not against the Odysseus release number.
-CORE_API_VERSION = "0.2"      # 0.2: provider callbacks, consumers and scopes (src/mods/capabilities.py)
+CORE_API_VERSION = "0.3"      # 0.2: provider callbacks, consumers and scopes (src/mods/capabilities.py)
+                              # 0.3: `token_scopes`, API tokens reaching a mod (src/mods/access.py)
 MANIFEST_VERSION = 1
 
 ID_RE = re.compile(r"^[a-z][a-z0-9-]{1,31}$")
@@ -307,6 +308,17 @@ def validate(raw: Any) -> Dict[str, Any]:
         errors.append("`admin_only` must be true or false")
         admin_only = False
     out["admin_only"] = admin_only
+
+    # API token scopes whose tokens may reach the mod's routes (src/mods/access.py).
+    token_scopes = raw.get("token_scopes", [])
+    if not isinstance(token_scopes, list) or not all(isinstance(s, str) for s in token_scopes):
+        errors.append("`token_scopes` must be a list of API token scopes")
+        token_scopes = []
+    from src.mods.access import MOD_TOKEN_SCOPES
+    bad = sorted({s for s in token_scopes if s not in MOD_TOKEN_SCOPES})
+    if bad:
+        errors.append(f"`token_scopes`: unknown scope(s) {', '.join(bad)} (allowed: {', '.join(sorted(MOD_TOKEN_SCOPES))})")
+    out["token_scopes"] = sorted({s for s in token_scopes if s in MOD_TOKEN_SCOPES})
 
     # ── runtime ──
     rt = raw.get("runtime")

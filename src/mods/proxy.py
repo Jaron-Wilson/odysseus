@@ -64,7 +64,7 @@ def page(status: int, title: str, text: str) -> Response:
 
 
 def upstream_headers(headers, client_host: Optional[str], scheme: str, mod_id: str, user: str,
-                     prefix: str) -> List[Tuple[str, str]]:
+                     prefix: str, token_scopes: Optional[List[str]] = None) -> List[Tuple[str, str]]:
     drop = _DROP_REQUEST | _connection_tokens(headers)
     out = [(k, v) for k, v in headers.items()
            if k.lower() not in drop and not k.lower().startswith("x-odysseus")]
@@ -78,7 +78,11 @@ def upstream_headers(headers, client_host: Optional[str], scheme: str, mod_id: s
     out.append(("x-forwarded-prefix", prefix))
     if client_host:
         out.append(("x-forwarded-for", client_host))
-    out.extend(signing.sign_identity(registry.token_of(mod_id), mod_id, user).items())
+    key = registry.token_of(mod_id)
+    ident = signing.sign_identity(key, mod_id, user)
+    out.extend(ident.items())
+    if token_scopes:
+        out.extend(signing.sign_scopes(key, mod_id, user, ident["X-Odysseus-Ts"], token_scopes).items())
     return out
 
 
@@ -230,14 +234,32 @@ async def handle_http(request: Request, mod_id: str, rest: str) -> Response:
     return resp
 
 
+def token_caller(request: Request, mod_id: str) -> Tuple[Optional[str], List[str]]:
+    """(owner, scopes) for an API token request the mod serves (its manifest's
+    `token_scopes`, src/mods/access.py), else (None, [])."""
+    if not getattr(request.state, "api_token", False):
+        return None, []
+    owner = getattr(request.state, "api_token_owner", None)
+    scopes = access.token_grant(registry.get(mod_id), getattr(request.state, "api_token_scopes", None))
+    return (owner, scopes) if owner and scopes else (None, [])
+
+
 async def _handle_http(request: Request, mod_id: str, rest: str) -> Response:
-    res = _resolve(mod_id, rest, cookie_user(request))
+    owner, token_scopes = token_caller(request, mod_id)
+    if token_scopes:
+        if signing.split_frame_path(rest)[0] is not None:
+            return page(400, "Bad request", "An API token call does not use a frame URL.")
+        if access.read_only_grant(token_scopes) and request.method not in ("GET", "HEAD"):
+            return page(405, "Read only", "This API token can only read.")
+    res = _resolve(mod_id, rest, owner if token_scopes else cookie_user(request))
     if isinstance(res, Response):
         return res
     entry, user, tok, upath = res
     if user is None:
         return page(401, "Not signed in", "Sign in to Odysseus first.")
-    if tok is None and user != signing.PUBLIC_USER and _is_navigation(request):
+    if user == signing.PUBLIC_USER:
+        token_scopes = []
+    if tok is None and user != signing.PUBLIC_USER and not token_scopes and _is_navigation(request):
         # Pages always load under a frame token (see the module doc).
         q = request.url.query
         target = f"/mods/{mod_id}/~{signing.frame_token(mod_id, user)}{upath}" + (f"?{q}" if q else "")
@@ -256,7 +278,7 @@ async def _handle_http(request: Request, mod_id: str, rest: str) -> Response:
     if request.url.query:
         url += "?" + request.url.query
     headers = upstream_headers(request.headers, request.client.host if request.client else None,
-                               request.url.scheme, mod_id, user, prefix)
+                               request.url.scheme, mod_id, user, prefix, token_scopes)
     body = None
     if request.method not in ("GET", "HEAD"):
         try:

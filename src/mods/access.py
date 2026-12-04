@@ -51,3 +51,25 @@ def known_user(user: Optional[str]) -> bool:
         return user in (getattr(mgr, "users", {}) or {})
     except Exception:
         return False
+
+
+# API token scopes that open a mod's routes to programs (docs/mods.md, "API
+# tokens"). A mod lists the ones it serves in its manifest's `token_scopes`;
+# only these can be listed, so a mod cannot claim a core scope such as
+# "chat" and pull every chat token through its own routes.
+MOD_TOKEN_SCOPES = {
+    "sms:read": "Read recent texts (the Phone & Messages mod)",
+}
+
+
+def token_grant(entry: Optional[dict], scopes) -> list:
+    """The scopes of an API token that a mod serves: its manifest's
+    `token_scopes` that the token has, sorted. Empty: the token does not
+    reach the mod."""
+    wanted = set((entry or {}).get("manifest", {}).get("token_scopes") or [])
+    return sorted(wanted & set(scopes or []) & set(MOD_TOKEN_SCOPES))
+
+
+def read_only_grant(scopes) -> bool:
+    """Every granted scope is a read scope: GET and HEAD only."""
+    return bool(scopes) and all(s.endswith(":read") for s in scopes)

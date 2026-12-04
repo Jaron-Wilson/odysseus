@@ -117,6 +117,16 @@ def websearch_token_fenced(scopes, path: str) -> bool:
     return set(scopes or []) == {"websearch"} and not inside
 
 
+def mod_token_fenced(scopes, path: str) -> bool:
+    """True when an API token has only mod-served scopes (src/mods/access.py
+    MOD_TOKEN_SCOPES, such as "sms:read") and asks for anything outside
+    /mods/*: other routes attribute a token to its owner, so it must not
+    reach them. The mod proxy then lets it into the mods that serve it."""
+    from src.mods.access import MOD_TOKEN_SCOPES
+    s = set(scopes or [])
+    return bool(s) and s <= set(MOD_TOKEN_SCOPES) and not (path or "").startswith("/mods/")
+
+
 def auth_error_response(request, status: int, message: str) -> JSONResponse:
     """The auth middleware's JSON error, {"error": message}. On /api/ext/* it
     also carries FastAPI's usual "detail" (the extension shows it) and, for an

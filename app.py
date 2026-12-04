@@ -472,6 +472,12 @@ if AUTH_ENABLED:
                         if websearch_token_fenced(matched_scopes, path):
                             return JSONResponse(status_code=403,
                                                 content={"error": "This token only works for /api/v1/websearch"})
+                        # A token with only mod-served scopes ("sms:read": the
+                        # phone mod's recent texts) reaches /mods/* and nothing else.
+                        from core.middleware import mod_token_fenced
+                        if mod_token_fenced(matched_scopes, path):
+                            return JSONResponse(status_code=403,
+                                                content={"error": "This token only works for the mods that serve its scopes"})
                         request.state.current_user = "api"
                         request.state.api_token = True
                         request.state.api_token_id = matched_id
