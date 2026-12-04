@@ -45,7 +45,7 @@ class Models:
 def clean(tmp_path, monkeypatch):
     import src.constants as const
     monkeypatch.setattr(const, "DATA_DIR", str(tmp_path))
-    R._sticky.clear(); R._inflight.clear(); R._vision.clear(); R._online.clear(); R._example_vecs.clear(); R._query_vecs.clear()
+    R._sticky.clear(); R._oom.clear(); R._inflight.clear(); R._vision.clear(); R._online.clear(); R._example_vecs.clear(); R._query_vecs.clear()
     monkeypatch.setattr(R, "_reachable", lambda url: "offline" not in url)
     monkeypatch.setitem(R.DEFAULTS, "unavailable", {})     # the lab's Monday mornings: tested on their own
     yield tmp_path
@@ -144,7 +144,7 @@ def test_chat_model_offline_falls_back_with_tools_kept():
 
 
 def test_too_long_for_the_fast_model_goes_to_the_long_context_one():
-    big = "easy: " + "x" * 200_000          # about 57k tokens: past qwen3:8b's 40k
+    big = "easy: " + "x" * 150_000          # about 43k tokens: past qwen3:8b's 40k, inside the lab's max_prompt
     (out, d), _ = run(chat({"role": "user", "content": big}))
     assert out["model"] == R.DEFAULTS["long"][0] and "too long" in d["reason"]
 
@@ -161,11 +161,11 @@ def test_too_long_for_every_model_is_an_error_for_the_client():
     huge = "hard: " + "x" * 1_000_000         # about 286k tokens: past every model's context
     (out, d), _ = run(chat({"role": "user", "content": huge}))
     assert d["status"] == 400 and d["code"] == "context_length_exceeded" and not d["model"]
-    assert "maximum context length" in d["error"] and "262144" in d["error"]
+    assert "maximum context length" in d["error"] and "larger than any local model's window (max 49152" in d["error"]
 
 
 def test_too_long_with_the_long_context_model_offline_is_an_error_not_a_request_to_it():
-    big = "easy: " + "x" * 200_000
+    big = "easy: " + "x" * 150_000
     (out, d), _ = run(chat({"role": "user", "content": big}),
                       url=lambda m: "http://offline" if m in R.DEFAULTS["long"] else "http://" + m)
     assert d["code"] == "context_length_exceeded" and "offline" in d["error"]
@@ -174,7 +174,7 @@ def test_too_long_with_the_long_context_model_offline_is_an_error_not_a_request_
 def test_the_next_long_context_model_is_used_when_the_first_cannot_be(clean):
     (clean / "gateway_router.json").write_text(json.dumps(
         {"long": [R.DEFAULTS["strong"], "other:gemma4:26b"]}))
-    big = "easy: " + "x" * 200_000
+    big = "easy: " + "x" * 150_000
     (out, d), _ = run(chat({"role": "user", "content": big}),
                       url=lambda m: "http://offline" if m == R.DEFAULTS["strong"] else "http://" + m)
     assert out["model"] == "other:gemma4:26b" and "offline" in d["reason"] and not d.get("error")
@@ -208,7 +208,7 @@ def test_the_lab_is_skipped_in_its_off_hours(clean):
     (clean / "gateway_router.json").write_text(json.dumps({"unavailable": {"a-liberty-11435": ["* 00:00-24:00"]}}))
     (out, d), _ = run(chat({"role": "user", "content": "hard: build a feature"}))
     assert out["model"] == R.DEFAULTS["fallback"][0] and "not used at this hour" in d["reason"]
-    big = "easy: " + "x" * 200_000            # too long for the fallback, and the lab is out: an error
+    big = "easy: " + "x" * 150_000            # too long for the fallback, and the lab is out: an error
     (out, d), _ = run(chat({"role": "user", "content": big}, system="s4"))
     assert d["code"] == "context_length_exceeded" and "not used at this hour" in d["error"]
 
@@ -570,3 +570,86 @@ def test_an_embeddings_endpoint_that_does_not_connect_is_skipped_for_a_while(mon
 
 def test_embeddings_connect_quickly():
     assert R.EMBED_CONNECT_S <= 5
+
+
+# ── windows: the prompt must fit, sticky or not; out of memory; never the cloud for plain auto ─────────
+
+MOE, BACKUP, LAB = "moe:unrestricted", "box3090:qwen3.8-27b", "a-liberty-11435:qwen3.8:27b"
+
+
+def _subagent_first(tmp_path, **more):
+    """Like the settings of 2026-12-03: one model for every route with a 64k window, the 3090 as the backup."""
+    cfg = {"strong": MOE, "fast": MOE, "chat": "", "long": [BACKUP, LAB], "fallback": [BACKUP, LAB],
+           "context": {**R.DEFAULTS["context"], "unrestricted": 65536}, **more}
+    (tmp_path / "gateway_router.json").write_text(json.dumps(cfg))
+
+
+def _sized(tokens, text="hard: list the tasks"):
+    return text + " " + "x" * int(tokens * 3.5)
+
+
+def test_a_kept_route_yields_when_the_prompt_no_longer_fits(clean):
+    _subagent_first(clean)
+    first = {"role": "user", "content": "hard: find out why it crashes"}
+    (out, d), _ = run(chat(first))
+    assert out["model"] == MOE and d["route"] == "hard"
+    # the next step of the same conversation is about 60k tokens: past moe's window (65536 less a tenth, with 4096 for the answer)
+    grown = chat(first, {"role": "assistant", "content": "x" * int(60_000 * 3.5)},
+                 {"role": "tool", "tool_call_id": "1", "content": "ok"})
+    (out, d), _ = run(grown)
+    assert d["how"] == "kept for this conversation" and d["label"] == "hard"
+    assert out["model"] == BACKUP and not d.get("error")
+    assert "too long for hard's model" in d["reason"] and f"{MOE} reads at most 58982 tokens" in d["reason"]
+    assert f"{BACKUP} reads it" in d["reason"]
+
+
+def test_max_prompt_is_read_by_model_id_endpoint_slug_or_name():
+    assert R.max_prompt_of({"max_prompt": {LAB: 1000}}, LAB) == 1000
+    assert R.max_prompt_of({"max_prompt": {"a-liberty-11435": 2000}}, LAB) == 2000
+    assert R.max_prompt_of({"max_prompt": {"qwen3.8": 3000}}, LAB) == 3000
+    assert R.max_prompt_of({"max_prompt": {}}, LAB) is None
+    assert R.window_of({"context": {"qwen3.8:27b": 262144}, "max_prompt": {"a-liberty-11435": 49152}}, LAB) == 49152
+
+
+def test_too_long_for_every_local_model_fails_fast_with_the_size(clean):
+    _subagent_first(clean, max_prompt={"box3090": 32768, "a-liberty-11435": 32768})
+    (out, d), m = run(chat({"role": "user", "content": _sized(60_000)}))
+    assert d["status"] == 400 and d["code"] == "context_length_exceeded" and d["model"] == ""
+    assert f"prompt of {d['tokens']} tokens is larger than any local model's window (max 58982" in d["error"]
+
+
+def test_a_model_that_ran_out_of_memory_is_not_sent_that_size_again(clean, monkeypatch):
+    _subagent_first(clean)
+    assert R.is_oom('{"error":{"message":"ROCm error: out of memory\\n  current device: 0"}}')
+    assert R.is_oom(b"CUDA error: out of memory") and R.is_oom("hipErrorOutOfMemory")
+    assert not R.is_oom('{"error":{"message":"rate limited"}}')
+    payload = chat({"role": "user", "content": _sized(40_000)})
+    (out, d), _ = run(payload)
+    assert out["model"] == MOE
+    R.note_oom(MOE, d["tokens"])
+    R._sticky.clear()
+    (out, d), _ = run(payload)
+    assert out["model"] == BACKUP and f"{MOE} ran out of memory on a prompt this long lately" in d["reason"]
+    small = chat({"role": "user", "content": _sized(5_000)}, system="other")
+    (out, d), _ = run(small)
+    assert out["model"] == MOE                         # a smaller prompt still goes to it
+    t = R.time.time()
+    monkeypatch.setattr(R.time, "time", lambda: t + 3600)    # after oom_ttl_s it is tried again
+    R._sticky.clear()
+    (out, d), _ = run(payload)
+    assert out["model"] == MOE
+
+
+def test_plain_auto_never_uses_a_cloud_model(clean):
+    terra = R.DEFAULTS["remote"]["easy"]["model"]
+    _subagent_first(clean, long=[terra, BACKUP], fallback=[terra, BACKUP])
+    (out, d), _ = run(chat({"role": "user", "content": "hard: fix it"}), url=lambda m: "http://offline" if m == MOE else "http://" + m)
+    assert out["model"] == BACKUP and f"{terra} is a cloud model, used only by auto:remote" in d["reason"]
+    (out, d), _ = run(chat({"role": "user", "content": _sized(60_000)}, system="s2"))
+    assert out["model"] == BACKUP
+    _subagent_first(clean, long=[terra], fallback=[terra])
+    (out, d), _ = run(chat({"role": "user", "content": _sized(60_000)}, system="s3"))
+    assert d["code"] == "context_length_exceeded" and d["model"] == ""
+    # auto:remote is unchanged: its own models
+    (out, d), _ = run({**chat({"role": "user", "content": "hard: design it"}, system="s4"), "model": "auto:remote"})
+    assert out["model"] == R.DEFAULTS["remote"]["hard"]["model"]
