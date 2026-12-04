@@ -339,6 +339,7 @@ def setup_openai_gateway_routes() -> APIRouter:
                 log(404, error="auto is turned off")
                 return _error(404, "the auto model is turned off (gateway_router.json)", "model_not_found")
             session, parent = auto_router.session_ids(request.headers)
+            asked = payload
             payload, decision = await auto_router.route(payload, owner, _complete, session=session, parent=parent)
             if decision.get("error"):
                 log(decision.get("status") or 503, error=decision["error"])
@@ -355,42 +356,68 @@ def setup_openai_gateway_routes() -> APIRouter:
             if relayed:
                 extra["X-Odysseus-Images"] = relayed["reason"].encode("ascii", "replace").decode()[:300]
                 state["reason"] = relayed["reason"][:300]
-        model_id = str(payload.get("model") or "")
-        state["resolved"] = model_id
-        extra["X-Odysseus-Model"] = model_id.encode("ascii", "replace").decode()
-        if is_auto:
-            extra["X-Odysseus-Requested"] = requested.encode("ascii", "replace").decode()
-        try:
-            url, headers, model, translate = await asyncio.to_thread(gw.resolve, model_id, owner)
-        except LookupError as e:
-            log(404, error=str(e))
-            return _error(404, str(e), "model_not_found")
-        fb_s = await asyncio.to_thread(fallback.settings)
-        twin, _why = fallback.plan(model_id, payload, owner, translate, fb_s)
-        auto_router.begin(model_id)                    # how busy each endpoint is, for the auto model
-        ended = []
-
-        def done():
-            if not ended:
-                ended.append(True)
-                auto_router.end(model_id)
-        if translate:
+        retried = False
+        while True:
+            model_id = str(payload.get("model") or "")
+            state["resolved"] = model_id
+            extra["X-Odysseus-Model"] = model_id.encode("ascii", "replace").decode()
+            if is_auto:
+                extra["X-Odysseus-Requested"] = requested.encode("ascii", "replace").decode()
             try:
-                return await _translated(url, headers, model, payload, owner, done=done, extra=extra, log=log)
-            except BaseException:
+                url, headers, model, translate = await asyncio.to_thread(gw.resolve, model_id, owner)
+            except LookupError as e:
+                log(404, error=str(e))
+                return _error(404, str(e), "model_not_found")
+            fb_s = await asyncio.to_thread(fallback.settings)
+            twin, _why = fallback.plan(model_id, payload, owner, translate, fb_s)
+            auto_router.begin(model_id)                    # how busy each endpoint is, for the auto model
+            ended = []
+
+            def done():
+                if not ended:
+                    ended.append(True)
+                    auto_router.end(model_id)
+            if translate:
+                try:
+                    return await _translated(url, headers, model, payload, owner, done=done, extra=extra, log=log)
+                except BaseException:
+                    done()
+                    raise
+            upstream = dict(payload, model=model)
+            want_stream = bool(upstream.get("stream"))
+            client = _client()
+            try:
+                resp = await client.send(client.build_request("POST", url, json=upstream, headers=headers), stream=True)
+            except httpx.HTTPError as e:
+                await client.aclose()
                 done()
-                raise
-        upstream = dict(payload, model=model)
-        want_stream = bool(upstream.get("stream"))
-        client = _client()
-        try:
-            resp = await client.send(client.build_request("POST", url, json=upstream, headers=headers), stream=True)
-        except httpx.HTTPError as e:
-            await client.aclose()
-            done()
-            log(502, error=f"unreachable ({type(e).__name__})")
-            logger.warning("gateway: %s unreachable: %s", url, type(e).__name__)
-            return _error(502, f"the model's server did not answer ({type(e).__name__})", "upstream_unreachable")
+                log(502, error=f"unreachable ({type(e).__name__})")
+                logger.warning("gateway: %s unreachable: %s", url, type(e).__name__)
+                return _error(502, f"the model's server did not answer ({type(e).__name__})", "upstream_unreachable")
+            # an auto request whose model ran out of memory: that model is not sent prompts this large for a while
+            # (src/gateway_router.py note_oom), and the request is routed once more, to a model that fits
+            if not (is_auto and resp.status_code >= 400 and not retried):
+                break
+            try:
+                err = await resp.aread()
+            finally:
+                await resp.aclose()
+                await client.aclose()
+                done()
+            if not auto_router.is_oom(err):
+                log(resp.status_code, None, 0, err[:200].decode("utf-8", "replace"))
+                return Response(content=err, status_code=resp.status_code,
+                                media_type=resp.headers.get("content-type") or "application/json", headers=extra or None)
+            retried = True
+            auto_router.note_oom(model_id, int(decision.get("tokens") or auto_router.estimate_tokens(asked)))
+            payload, decision = await auto_router.route(asked, owner, _complete, session=session, parent=parent)
+            note = f"{model_id} ran out of memory, so routed again: "
+            if decision.get("error"):
+                state["reason"] = (note + str(decision.get("reason") or ""))[:300]
+                log(decision.get("status") or 503, error=decision["error"])
+                return _error(decision.get("status") or 503, decision["error"], decision.get("code"))
+            extra["X-Odysseus-Route"] = f"{decision['model']}; {note}{decision['reason']}"[:500]
+            state["reason"] = (note + str(decision.get("reason") or ""))[:300]
         ctype = resp.headers.get("content-type") or ("text/event-stream" if want_stream else "application/json")
         if not want_stream:
             try:

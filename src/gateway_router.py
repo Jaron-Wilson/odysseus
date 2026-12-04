@@ -7,7 +7,15 @@ is still understood. In order:
 1. Rules that always hold, checked on every request:
    - a conversation longer than the chosen model can read goes to the first long-context model that can read it
      and can be used now; when none can, the client gets a "maximum context length" error, so it compacts the
-     conversation (an image counts as a fixed amount, not as the length of its data);
+     conversation (an image counts as a fixed amount, not as the length of its data). A model's window is the least
+     of a tenth under its trained ``context``, its ``max_prompt`` (what its server or GPU memory really holds) and
+     what it ran out of memory on lately; the prompt must fit with ``answer_reserve`` tokens left for the answer.
+     This holds for a conversation's kept route too: it keeps its label (hard), never a model it no longer fits.
+     The error comes at once ("prompt of N tokens is larger than any local model's window (max M)"), not after a
+     request that waits for the server to run out of memory;
+   - a model whose server answers with an out-of-memory error (ROCm, CUDA, Ollama) is not sent prompts that large
+     for ``oom_ttl_s``, and the gateway retries the request once on another model that fits (``note_oom``);
+   - cloud models (endpoints in ``cloud``, and auto:remote's own models) are used only by auto:remote;
    - an endpoint that is offline, outside the hours it may be used (``unavailable``: the lab's arrietty is never
      used on Monday mornings), or busy with as many gateway requests as it can take at once (arrietty runs one at a
      time), is skipped for the next model on the fallback list. When nothing is left, a busy one waits its turn;
@@ -149,6 +157,18 @@ DEFAULTS: Dict = {
     "context": {"qwen3.8:27b": 262144, "qwen3.8-27b": 262144, "gemma4:26b": 262144, "gpt-oss:20b": 131072,
                 "qwen3:8b": 40960, "gemma3:1b": 32768, "qwen2.5vl:7b": 128000, "llama3.2-vision": 131072, "deepseek-r1:8b": 131072,
                 "llama3.1": 131072},
+    # The largest prompt, in tokens, a model can really be sent, by model id, endpoint slug or model name: the
+    # server's own window (Ollama num_ctx, llama-server --ctx-size) or what its GPU memory holds, when that is less
+    # than the trained "context". The lab's arrietty ran out of GPU memory ("ROCm error: out of memory") on prompts
+    # of about 60k tokens on 2026-12-03, though qwen3.8:27b is trained for 262k. Not listed: the trained context.
+    "max_prompt": {"a-liberty-11435": 49152},
+    # tokens kept free for the answer: a prompt fits a model when prompt + answer_reserve is inside its window
+    "answer_reserve": 4096,
+    # after an out-of-memory answer, how long a model is not sent prompts that large again (seconds)
+    "oom_ttl_s": 1800,
+    # cloud endpoints (by slug) that plain auto, auto:fast and auto:hard never use; auto:remote's own models are
+    # also never used at those levels
+    "cloud": ["chatgpt"],
     "examples": {
         "chat": [
             "what does git rebase do?",
@@ -573,6 +593,70 @@ def context_of(cfg: Dict, model_id: str) -> Optional[int]:
     name = model_id.split(":", 1)[1] if ":" in model_id else model_id
     table = cfg.get("context") or {}
     return next((v for k, v in table.items() if name == k or name.startswith(k + ":")), None)
+
+
+def max_prompt_of(cfg: Dict, model_id: str) -> Optional[int]:
+    """The "max_prompt" setting for a model: by its id, then its endpoint slug, then its model name."""
+    table = cfg.get("max_prompt") or {}
+    name = model_id.split(":", 1)[1] if ":" in model_id else model_id
+    for key in (model_id, slug_of(model_id)):
+        if key in table:
+            return int(table[key])
+    return next((int(v) for k, v in table.items() if name == k or name.startswith(k + ":")), None)
+
+
+# Out of memory: a model whose server answered a prompt with an out-of-memory error is not sent prompts that large
+# again for "oom_ttl_s" (model id -> (prompt tokens it failed on, until)). Asked for on 2026-12-03, after six
+# opencode requests of about 60k tokens each waited about a minute for arrietty's "ROCm error: out of memory".
+_oom: Dict[str, Tuple[int, float]] = {}
+OOM_RE = re.compile(r"out of memory|outofmemory|hipErrorOutOfMemory|cudaErrorMemoryAllocation|"
+                    r"failed to allocate|requires more system memory|insufficient memory", re.I)
+
+
+def is_oom(text) -> bool:
+    """Does an upstream error body read as the model's server running out of (GPU) memory?"""
+    if isinstance(text, (bytes, bytearray)):
+        text = bytes(text[:4000]).decode("utf-8", "replace")
+    return bool(OOM_RE.search(str(text or "")[:4000]))
+
+
+def note_oom(model_id: str, tokens: int, cfg: Optional[Dict] = None) -> None:
+    """Remember that this model ran out of memory on a prompt of about ``tokens``."""
+    ttl = float((cfg or config()).get("oom_ttl_s") or 1800)
+    with _lock:
+        prev = _oom.get(model_id)
+        low = min(int(tokens), prev[0]) if prev and prev[1] > time.time() else int(tokens)
+        _oom[model_id] = (low, time.time() + ttl)
+    logger.warning("gateway: %s ran out of memory on about %d tokens; not sent prompts that large for %ds",
+                   model_id, tokens, int(ttl))
+
+
+def _oom_limit(model_id: str) -> Optional[int]:
+    """A window learned from an out-of-memory answer: a tenth under the prompt that failed."""
+    got = _oom.get(model_id)
+    if not got:
+        return None
+    if got[1] <= time.time():
+        with _lock:
+            _oom.pop(model_id, None)
+        return None
+    return int(got[0] * 0.9)
+
+
+def window_of(cfg: Dict, model_id: str) -> Optional[int]:
+    """The most tokens (prompt and answer) a model can be sent now: a tenth under its trained context (the token
+    count is an estimate), its "max_prompt", and what it ran out of memory on lately, whichever is least. None when
+    nothing is known."""
+    c, mp, oom = context_of(cfg, model_id), max_prompt_of(cfg, model_id), _oom_limit(model_id)
+    sizes = [int(c * 0.9)] if c else []
+    sizes += [x for x in (mp, oom) if x]
+    return min(sizes) if sizes else None
+
+
+def is_cloud(cfg: Dict, model_id: str) -> bool:
+    """A cloud model: on an endpoint listed in "cloud", or one of auto:remote's models."""
+    remote = {e["model"] for e in (_remote_entry(cfg.get("remote") or {}, r) for r in RANK) if e}
+    return slug_of(model_id) in set(cfg.get("cloud") or []) or model_id in remote
 
 
 # ── the outside world: injectable for tests ───────────────────────────────
@@ -1009,33 +1093,52 @@ async def route(payload: Dict, owner: Optional[str], complete: Complete, embed=N
         reason.append(f"auto:remote, {model}" + (f" at {pick['effort']} effort" if pick.get("effort") else ""))
     if model and model == cfg.get("chat"):
         tokens = estimate_tokens({"messages": messages})      # its tools are removed, so they do not count
-    ctx = context_of(cfg, model) if model else None
+    reserve = int(cfg.get("answer_reserve") or 0)
+    cloud_ok = level == "remote"
+
+    def fits(m: str) -> bool:
+        w = window_of(cfg, m)
+        return not (w and tokens + reserve > w)
+
+    def size_note(m: str) -> str:
+        oom = _oom_limit(m)
+        w = window_of(cfg, m)
+        if oom and w == oom:
+            return f"{m} ran out of memory on a prompt this long lately"
+        return f"{m} reads at most {w} tokens"
     too_long = False
-    if ctx and tokens > ctx * 0.9:
+    if model and not fits(model):
         if model == cfg.get("chat"):
             model, tokens = cfg["fast"], estimate_tokens(payload)
             reason.append(f"too long for {cfg['chat']}, so the fast model")
-            ctx = context_of(cfg, model)
-        if ctx and tokens > ctx * 0.9:
+        if not fits(model):
             too_long = True
-            reason.append(f"about {tokens} tokens is too long for {label}'s model, so a long-context one")
-
-    def fits(m: str) -> bool:
-        c = context_of(cfg, m)
-        return not (c and tokens > c * 0.9)
-    # the model picked, then (when too long) the long-context ones, then the fallback list; each must be able to
-    # read the conversation, be inside its hours, not busy and online
+            # the conversation keeps its label, but not a model it no longer fits: the best one that fits is used
+            reason.append(f"about {tokens} tokens (and {reserve} for the answer) is too long for {label}'s model "
+                          f"({size_note(model)}), so a long-context one")
+    # the model picked, then (when too long) the long-context ones, the strong one, then the fallback list and the
+    # fast one; each must be able to read the conversation, be inside its hours, not busy and online. Cloud models
+    # only at auto:remote.
+    wider = (_longs(cfg) + [cfg.get("strong")]) if too_long else []
     cands: List[str] = []
-    for m in [model] + (_longs(cfg) if too_long else []) + list(cfg.get("fallback") or []):
+    for m in [model] + wider + list(cfg.get("fallback") or []) + ([cfg.get("fast")] if too_long else []):
+        if not m:
+            continue
         if m in off:
             if f"{m} is turned off for auto" not in reason:
                 reason.append(f"{m} is turned off for auto")
             continue
-        if m and m not in cands:
+        if not cloud_ok and is_cloud(cfg, m):
+            if f"{m} is a cloud model, used only by auto:remote" not in reason:
+                reason.append(f"{m} is a cloud model, used only by auto:remote")
+            continue
+        if m not in cands:
             cands.append(m)
     chosen, waiting, error = None, None, None
     for cand in cands:
         if not fits(cand):
+            if too_long and cand != model:
+                reason.append(f"{size_note(cand)}")
             continue
         if off_hours(cfg, cand):
             reason.append(f"{slug_of(cand)} is not used at this hour")
@@ -1061,12 +1164,14 @@ async def route(payload: Dict, owner: Optional[str], complete: Complete, embed=N
             reason.append(f"{chosen} reads it")
         model = chosen
     elif (cands and not any(fits(m) for m in cands)) or too_long:
-        largest = max([c for c in (context_of(cfg, m) for m in cands) if c] or [0])
+        largest = max([w for w in (window_of(cfg, m) for m in cands) if w] or [0])
         why = "; ".join(reason[1:]) or "none can read it"
+        # said at once, not after a request that waits a minute for the server to run out of memory; the words
+        # "maximum context length" make clients such as opencode compact the conversation
         error = {"status": 400, "code": "context_length_exceeded",
-                 "error": f"This conversation is about {tokens} tokens, more than the maximum context length of any "
-                          f"model the auto model can use now (at most {largest} tokens: {why}). Compact the "
-                          "conversation or start a new one."}
+                 "error": f"prompt of {tokens} tokens is larger than any local model's window (max {largest}, with "
+                          f"{reserve} kept for the answer): more than the maximum context length of any model the "
+                          f"auto model can use now ({why}). Compact the conversation or start a new one."}
     else:
         error = {"status": 503, "code": "model_unavailable",
                  "error": "No model the auto model can use is available now (" + "; ".join(reason[1:]) + ")."}

@@ -367,3 +367,52 @@ def test_the_gateway_passes_the_opencode_session_headers_to_the_router(client, m
                 headers={"x-test-scopes": "chat", "x-opencode-session-id": "ses_abc",
                          "x-opencode-parent-session-id": "ses_up", "x-session-id": "bad id"})
     assert seen == {"session": "ses_abc", "parent": "ses_up"}
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_auto_retries_once_on_another_model_when_the_first_runs_out_of_memory(client, monkeypatch, tmp_path, stream):
+    """An upstream "ROCm error: out of memory" (arrietty on a 60k prompt, 2026-12-03): the model is marked as unable
+    to take prompts that large (gateway_router.note_oom) and the request is routed once more, to a model that fits."""
+    import src.constants as const
+    from src import gateway_router as router
+    monkeypatch.setattr(const, "DATA_DIR", str(tmp_path))
+    router._oom.clear()
+    first = "local-ollama:qwen3:8b"
+    other = next(i for i in ids() if i.endswith(":qwen3:8b") and i != first)
+    routed = []
+
+    async def fake_route(payload, owner, complete, **kw):
+        m = other if first in router._oom else first
+        routed.append(m)
+        return dict(payload, model=m), {"model": m, "reason": "hard (kept for this conversation)", "tokens": 60000}
+    monkeypatch.setattr(router, "route", fake_route)
+    up = Upstream(stream=stream)
+
+    def handler(request):
+        if "10.0.0.5" in str(request.url):
+            return httpx.Response(500, json={"error": {"message": "ROCm error: out of memory"}})
+        return up(request)
+    client.mk(handler)
+    r = client.post("/v1/chat/completions", headers={"x-test-scopes": "chat"},
+                    json={"model": "auto", "messages": [{"role": "user", "content": "list JD tasks"}], "stream": stream})
+    assert r.status_code == 200 and routed == [first, other]
+    assert r.headers["x-odysseus-route"].startswith(f"{other}; {first} ran out of memory, so routed again")
+    assert router._oom[first][0] == 60000 and len(up.seen) == 1
+    assert router._inflight.get("local-ollama") == 0
+    router._oom.clear()
+
+
+def test_auto_does_not_retry_an_error_that_is_not_out_of_memory(client, monkeypatch, tmp_path):
+    import src.constants as const
+    from src import gateway_router as router
+    monkeypatch.setattr(const, "DATA_DIR", str(tmp_path))
+    calls = []
+
+    async def fake_route(payload, owner, complete, **kw):
+        calls.append(1)
+        return dict(payload, model="local-ollama:qwen3:8b"), {"model": "local-ollama:qwen3:8b", "reason": "easy", "tokens": 10}
+    monkeypatch.setattr(router, "route", fake_route)
+    client.mk(lambda req: httpx.Response(429, json={"error": {"message": "slow down"}}))
+    r = client.post("/v1/chat/completions", headers={"x-test-scopes": "chat"},
+                    json={"model": "auto", "messages": [{"role": "user", "content": "hi"}], "stream": True})
+    assert r.status_code == 429 and r.json()["error"]["message"] == "slow down" and calls == [1]
