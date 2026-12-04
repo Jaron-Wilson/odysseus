@@ -7,6 +7,7 @@ user data.
 
 import asyncio
 import json
+import logging
 import zipfile
 from io import BytesIO
 from pathlib import Path
@@ -18,6 +19,8 @@ from fastapi.responses import StreamingResponse
 from src.auth_helpers import require_authenticated_request, require_user
 from src.tool_implementations import do_manage_notes
 from src.constants import COOKBOOK_STATE_FILE
+
+logger = logging.getLogger(__name__)
 
 
 COOKBOOK_READ_SCOPES = {"cookbook:read", "cookbook:launch"}
@@ -123,7 +126,7 @@ def setup_codex_routes(
                     "read": scoped(EMAIL_READ_SCOPES),
                     "draft": scoped(EMAIL_DRAFT_SCOPES),
                     "send": scoped(EMAIL_SEND_SCOPES),
-                    "actions": ["list", "read", "draft", "send"],
+                    "actions": ["list", "read", "attachments", "attachment_download", "draft", "send"],
                 },
                 "inbound": {
                     "read": scoped(INBOUND_READ_SCOPES),
@@ -253,6 +256,69 @@ def setup_codex_routes(
             cache_bust=None,
             owner=owner,
         )
+
+    # ── Email attachments (routes/email_attachments.py) ────────────────────
+    # Same scope as reading mail. Read only: EXAMINE + BODY.PEEK, never marks
+    # anything read. Registered before /emails/{uid} so tools.json is not a uid.
+
+    @router.get("/emails/tools.json")
+    def email_tools(request: Request):
+        _scope_owner(request, EMAIL_READ_SCOPES)
+        from routes import email_attachments as EA
+
+        return {"tools": EA.tools_schema(), "routes": EA.ROUTES,
+                "auth": "Authorization: Bearer <ody_ token with the email:read scope>"}
+
+    def _mail_conn(owner: str, account_id: str | None):
+        from routes import email_helpers
+
+        if account_id:
+            email_helpers._assert_owns_account(account_id, owner)
+        return email_helpers._imap(account_id, owner=owner)
+
+    @router.get("/emails/{uid}/attachments")
+    async def list_email_attachments(
+        request: Request,
+        uid: str,
+        folder: str = "INBOX",
+        account_id: str | None = None,
+    ):
+        owner = _scope_owner(request, EMAIL_READ_SCOPES)
+        from routes import email_attachments as EA
+
+        try:
+            return await asyncio.to_thread(EA.list_attachments, _mail_conn(owner, account_id), uid, folder)
+        except EA.AttachmentError as exc:
+            raise HTTPException(exc.status, exc.detail)
+        except HTTPException:
+            raise
+        except Exception as exc:
+            logger.warning(f"[codex] attachment list failed: {type(exc).__name__}")
+            raise HTTPException(502, "Mail operation failed")
+
+    @router.get("/emails/{uid}/attachments/{part}")
+    async def download_email_attachment(
+        request: Request,
+        uid: str,
+        part: str,
+        folder: str = "INBOX",
+        account_id: str | None = None,
+    ):
+        owner = _scope_owner(request, EMAIL_READ_SCOPES)
+        from fastapi.responses import Response
+        from routes import email_attachments as EA
+
+        try:
+            meta, data = await asyncio.to_thread(EA.fetch_attachment, _mail_conn(owner, account_id), uid, part, folder)
+        except EA.AttachmentError as exc:
+            raise HTTPException(exc.status, exc.detail)
+        except HTTPException:
+            raise
+        except Exception as exc:
+            logger.warning(f"[codex] attachment download failed: {type(exc).__name__}")
+            raise HTTPException(502, "Mail operation failed")
+        return Response(content=data, media_type=EA.safe_content_type(meta["content_type"]),
+                        headers=EA.download_headers(meta["filename"]))
 
     @router.get("/emails/{uid}")
     async def read_email(
