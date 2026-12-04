@@ -29,7 +29,7 @@ def test_empty_and_none_fields():
 def test_trailing_comma_keeps_the_address():
     # Compose chips leave "a@b.com," behind; strict getaddresses returned [('', '')] for the whole field, the
     # envelope came out empty and smtplib failed with a bare "{}".
-    assert email_routes._envelope_recipients("jaron@jarondynamics.com,") == ["jaron@jarondynamics.com"]
+    assert email_routes._envelope_recipients("maya@company.example,") == ["maya@company.example"]
     assert email_routes._envelope_recipients("a@x.com, b@y.com,") == ["a@x.com", "b@y.com"]
 
 
