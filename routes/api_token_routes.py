@@ -36,12 +36,16 @@ ALLOWED_SCOPES = {
     # Deep research for LLM agents and scripts: /api/v1/research/* only
     # (routes/research_api_routes.py), as its owner.
     "research",
+    # Plain web search for programs (results only, no page fetching) and one-page fetch:
+    # /api/v1/websearch/* only (routes/websearch_api_routes.py), as its owner.
+    "websearch",
 }
 TOKEN_PROFILES = {
     "chat": ["chat"],
     "codex_todos": ["todos:read", "todos:write"],
     "codex_email_drafts": ["email:read", "email:draft", "documents:read", "documents:write"],
     "deep_research": ["research"],
+    "websearch": ["websearch"],
 }
 
 

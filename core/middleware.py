@@ -106,6 +106,17 @@ def research_token_fenced(scopes, path: str) -> bool:
     return set(scopes or []) == {"research"} and not inside
 
 
+WEBSEARCH_API_PREFIX = "/api/v1/websearch"
+
+
+def websearch_token_fenced(scopes, path: str) -> bool:
+    """True when an API token scoped only "websearch" (plain web search for programs,
+    routes/websearch_api_routes.py) asks for anything outside /api/v1/websearch."""
+    path = path or ""
+    inside = path == WEBSEARCH_API_PREFIX or path.startswith(WEBSEARCH_API_PREFIX + "/")
+    return set(scopes or []) == {"websearch"} and not inside
+
+
 def auth_error_response(request, status: int, message: str) -> JSONResponse:
     """The auth middleware's JSON error, {"error": message}. On /api/ext/* it
     also carries FastAPI's usual "detail" (the extension shows it) and, for an
