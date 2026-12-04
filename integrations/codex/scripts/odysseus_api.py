@@ -17,6 +17,8 @@ def _usage() -> int:
     print("  odysseus_api.py todos add TITLE", file=sys.stderr)
     print("  odysseus_api.py emails list [limit]", file=sys.stderr)
     print("  odysseus_api.py emails read UID", file=sys.stderr)
+    print("  odysseus_api.py emails attachments UID", file=sys.stderr)
+    print("  odysseus_api.py emails attachment UID PART OUT_FILE", file=sys.stderr)
     print("  odysseus_api.py cookbook tasks", file=sys.stderr)
     print("  odysseus_api.py cookbook servers", file=sys.stderr)
     print("  odysseus_api.py cookbook cached [HOST]", file=sys.stderr)
@@ -49,6 +51,7 @@ def main() -> int:
         return _usage()
 
     command = sys.argv[1].lower()
+    out_file = None
     if command == "capabilities":
         method = "GET"
         path = "/api/codex/capabilities"
@@ -78,6 +81,15 @@ def main() -> int:
         elif action == "read" and len(sys.argv) >= 4:
             method = "GET"
             path = f"/api/codex/emails/{sys.argv[3]}"
+            body = None
+        elif action == "attachments" and len(sys.argv) >= 4:
+            method = "GET"
+            path = f"/api/codex/emails/{sys.argv[3]}/attachments"
+            body = None
+        elif action == "attachment" and len(sys.argv) >= 6:
+            method = "GET"
+            path = f"/api/codex/emails/{sys.argv[3]}/attachments/{sys.argv[4]}"
+            out_file = sys.argv[5]
             body = None
         else:
             return _usage()
@@ -170,7 +182,12 @@ def main() -> int:
 
     req = urllib.request.Request(base_url + path, data=data, headers=headers, method=method)
     try:
-        with urllib.request.urlopen(req, timeout=20) as resp:
+        with urllib.request.urlopen(req, timeout=120 if out_file else 20) as resp:
+            if out_file:
+                with open(out_file, "wb") as fh:
+                    fh.write(resp.read())
+                print(json.dumps({"saved": out_file, "content_type": resp.headers.get("Content-Type", "")}))
+                return 0
             print(resp.read().decode("utf-8"))
             return 0
     except urllib.error.HTTPError as exc:

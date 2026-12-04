@@ -1207,6 +1207,13 @@ def setup_email_routes():
             sender_name, sender_addr = email.utils.parseaddr(sender)
             parsed_date = email.utils.parsedate_to_datetime(date_str) if date_str else None
             attachments = _list_attachments_from_msg(msg)
+            try:
+                # Additive: part (IMAP part number for /api/codex/emails/{uid}/attachments/{part}),
+                # content_id and inline on each entry.
+                from routes.email_attachments import add_part_ids
+                add_part_ids(msg, attachments)
+            except Exception as _ae:
+                logger.debug(f"attachment part ids skipped: {_ae}")
 
             if mark_seen:
                 # Set \Seen in a separate readwrite session so concurrent reads

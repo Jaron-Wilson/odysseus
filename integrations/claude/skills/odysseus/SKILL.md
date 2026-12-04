@@ -66,12 +66,19 @@ The scoped agent API supports email reads:
 
 - `GET /api/codex/emails?folder=INBOX&limit=10&offset=0&filter=all`
 - `GET /api/codex/emails/{uid}?folder=INBOX`
+- `GET /api/codex/emails/{uid}/attachments?folder=INBOX` lists the attachments, inline images included: `index`, `part`, `filename`, `content_type`, `size`, `content_id`, `inline`
+- `GET /api/codex/emails/{uid}/attachments/{part}?folder=INBOX` returns one attachment's bytes (at most 50 MB)
+- `GET /api/codex/emails/tools.json` gives the OpenAI tools schema for these read calls
+
+The read message also lists its attachments, each with its `part`. None of these mark mail read.
 
 Use the bundled helper script when available:
 
 ```bash
 python3 ~/.claude/skills/odysseus/scripts/odysseus_api.py emails list 5
 python3 ~/.claude/skills/odysseus/scripts/odysseus_api.py emails read UID
+python3 ~/.claude/skills/odysseus/scripts/odysseus_api.py emails attachments UID
+python3 ~/.claude/skills/odysseus/scripts/odysseus_api.py emails attachment UID PART /tmp/file.pdf
 ```
 
 If `/api/codex/capabilities` does not show `email.read: true`, do not inspect email. Ask the user to enable Email read in the Claude Agent settings.
