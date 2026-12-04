@@ -427,8 +427,9 @@ it, on its card in Settings > Mods and by `python -m src.mods validate`.
 | `name` | Required, up to 60 characters. |
 | `version` | Required, like `1`, `1.2` or `1.2.3`, with an optional `-suffix`. |
 | `description`, `author`, `license`, `homepage` | Optional text. |
-| `min_core` | The oldest mod API it works with. The core is `0.2` (0.2 added provider callbacks, `consumers` and `scopes`; every 0.1 mod still works); a mod asking for more is refused. |
+| `min_core` | The oldest mod API it works with. The core is `0.3` (0.2 added provider callbacks, `consumers` and `scopes`; 0.3 added `token_scopes`; every 0.1 mod still works); a mod asking for more is refused. |
 | `tags` | Optional, up to 10 lowercase slugs like `3d-printing` (see [Tags](#tags)). Unknown tags are allowed. |
+| `token_scopes` | Optional list of Odysseus API token scopes the mod serves to programs (see [API tokens](#api-tokens)). Only mod-served scopes may be listed: today `sms:read`. |
 | `admin_only` | Optional, default `false`. `true` for a mod that gives admin powers (a shell on the server, its files, other users' sessions): only admins can ever use it. Its **Who can use it** setting is fixed to Admins (setting it to All users is refused), and the install review says so. |
 | `icon_url` | Optional https URL of a square image, shown in Browse (only from GitHub's hosts). |
 | `screenshots` | Optional list of up to 8 https image URLs, shown on the details (only from GitHub's hosts). |
@@ -540,6 +541,28 @@ seconds off. The user is never empty:
 | Reading the tool list, delivering an event | `odysseus-core`: the core on its own, for no user |
 
 The health check is sent without identity headers.
+
+### API tokens
+
+A program (a script, a dashboard) can call a mod's routes with an Odysseus API token
+(`Authorization: Bearer ody_...`) when the mod lists one of the token's scopes in its manifest's
+`token_scopes`. Only mod-served scopes can be listed (`MOD_TOKEN_SCOPES` in `src/mods/access.py`;
+today `sms:read`, read recent texts). Such a request:
+
+- is for the token's owner (`X-Odysseus-User`), who must be allowed to use the mod;
+- carries the scopes the mod serves that the token has, signed with the same key and timestamp:
+
+```
+X-Odysseus-Scopes:     sms:read
+X-Odysseus-Scopes-Sig: hex(HMAC-SHA256(key = mod token, msg = "v1-scopes\n<mod id>\n<user>\n<ts>\n<scopes>"))
+```
+
+- is never redirected to a frame URL, and with only `:read` scopes may only `GET` or `HEAD`.
+
+A session request never has these headers (the client's own are stripped), so a mod that sees
+valid ones knows the caller is a program and must refuse it on every route that does not need
+one of those scopes. A token without such a scope gets 401 from every mod, as before. A token
+with only mod-served scopes reaches `/mods/*` and nothing else in Odysseus.
 
 ### Public paths
 

@@ -220,7 +220,7 @@ def test_a_plain_call_still_goes_to_the_provider(env):
 
 
 def test_a_mod_can_require_the_callback_api():
-    assert mf.CORE_API_VERSION == "0.2"
+    assert mf.CORE_API_VERSION == "0.3"
     assert mf.validate(_man(min_core="0.2"))["min_core"] == "0.2"
     with pytest.raises(mf.ManifestError):
-        mf.validate(_man(min_core="0.3"))
+        mf.validate(_man(min_core="0.4"))

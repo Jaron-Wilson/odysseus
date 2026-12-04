@@ -39,6 +39,10 @@ ALLOWED_SCOPES = {
     # Plain web search for programs (results only, no page fetching) and one-page fetch:
     # /api/v1/websearch/* only (routes/websearch_api_routes.py), as its owner.
     "websearch",
+    # Read recent texts: GET /mods/phone/api/sms/recent and /thread (the Phone &
+    # Messages mod). A mod-served scope (src/mods/access.py MOD_TOKEN_SCOPES):
+    # a token with only this scope reaches /mods/* and nothing else.
+    "sms:read",
 }
 TOKEN_PROFILES = {
     "chat": ["chat"],
