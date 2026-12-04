@@ -466,6 +466,12 @@ if AUTH_ENABLED:
                         if research_token_fenced(matched_scopes, path):
                             return JSONResponse(status_code=403,
                                                 content={"error": "This token only works for /api/v1/research"})
+                        # A token scoped only "websearch" (plain web search for programs) reaches
+                        # /api/v1/websearch and nothing else.
+                        from core.middleware import websearch_token_fenced
+                        if websearch_token_fenced(matched_scopes, path):
+                            return JSONResponse(status_code=403,
+                                                content={"error": "This token only works for /api/v1/websearch"})
                         request.state.current_user = "api"
                         request.state.api_token = True
                         request.state.api_token_id = matched_id
@@ -713,6 +719,10 @@ app.include_router(setup_research_routes(research_handler, session_manager=sessi
 # scope, acting as their owner (routes/research_api_routes.py).
 from routes.research_api_routes import setup_research_api_routes
 app.include_router(setup_research_api_routes(research_handler))
+# Plain web search (results only, no page fetching) and one-page fetch for programs: API tokens with the
+# "websearch" scope (routes/websearch_api_routes.py). JD Admin's applicant research uses it.
+from routes.websearch_api_routes import setup_websearch_api_routes
+app.include_router(setup_websearch_api_routes())
 
 # The service worker must be served from the root to get root scope. Mounted
 # under /static it is confined to /static/, so it never controls the app at /
