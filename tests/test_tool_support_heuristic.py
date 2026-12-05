@@ -7,7 +7,7 @@ Verifies two critical cases:
      allow-list (_API_HOSTS), so cloud deepseek users keep working.
 """
 import pytest
-from src.agent_loop import _API_HOSTS, _endpoint_lookup_keys, _is_ollama_openai_compat_url
+from src.agent_loop import _API_HOSTS, _NATIVE_TOOL_MODEL_KEYWORDS, _endpoint_lookup_keys, _is_ollama_openai_compat_url
 from src.llm_core import _is_ollama_native_url
 
 
@@ -15,14 +15,7 @@ def _compute_is_api_model(model: str, endpoint_url: str, endpoint_supports=None)
     """Replicate the heuristic from stream_agent_loop without side effects."""
     model_lc = model.lower()
 
-    model_supports_tools = any(kw in model_lc for kw in (
-        "gpt-4", "gpt-5", "gpt-o", "claude", "gemini", "gemma",
-        "qwen3", "qwen2.5", "mixtral", "mistral", "llama-3.1", "llama-3.2",
-        "llama-3.3", "llama-4",
-        "minimax", "kimi", "yi-", "phi-3", "phi-4", "command-r",
-        "glm-4", "internlm", "hermes",
-        "deepseek-v", "deepseek-chat",
-    ))
+    model_supports_tools = any(kw in model_lc for kw in _NATIVE_TOOL_MODEL_KEYWORDS)
     model_no_tools = any(kw in model_lc for kw in (
         "deepseek-r1",
     ))
@@ -128,6 +121,15 @@ class TestDeepSeekToolSupport:
 
     def test_qwen_local_non_ollama_still_gets_tools(self):
         assert _compute_is_api_model("qwen2.5:14b", "http://localhost:8000/v1") is True
+
+    def test_qwen4_lab_ollama_gets_native_tools(self):
+        # Ollama on a non-default port (the lab tunnel) is not caught by the
+        # 11434 check, so the model name decides; qwen4 must be known.
+        for m in ("qwen4-abliterated-32k", "qwen4-abliterated-32k:latest", "qwen4:latest", "qwen4-32k"):
+            assert _compute_is_api_model(m, "http://100.102.86.125:11435/v1") is True, m
+
+    def test_unknown_model_on_lab_ollama_gets_fenced_tools(self):
+        assert _compute_is_api_model("someother-unrestricted", "http://100.102.86.125:11435/v1") is False
 
     def test_llama_local_non_ollama_gets_tools_via_host(self):
         assert _compute_is_api_model("llama3.2:3b", "http://localhost:8000/v1") is True

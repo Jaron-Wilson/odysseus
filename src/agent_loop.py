@@ -673,6 +673,24 @@ _cached_base_prompt = None
 _cached_base_prompt_key = None
 
 # Constants — moved out of hot paths to avoid per-request/per-round allocation
+# Model names (lowercase substrings) that take native OpenAI-style tool schemas.
+# A model not matched here, on an endpoint without supports_tools set, gets the
+# fenced text tool format instead: an "unrestricted"/abliterated qwen4 build
+# fell back to it and garbled its calls, so families need listing by name.
+_NATIVE_TOOL_MODEL_KEYWORDS = (
+    "gpt-4", "gpt-5", "gpt-o", "claude", "gemini", "gemma",
+    "qwen4", "qwen3", "qwen2.5", "mixtral", "mistral", "llama-3.1", "llama-3.2",
+    "llama-3.3", "llama-4",
+    # Local-served models that follow OpenAI-style function calling
+    # via vLLM's `--enable-auto-tool-choice`. Belt-and-suspenders
+    # with the per-endpoint flag.
+    "minimax", "kimi", "yi-", "phi-3", "phi-4", "command-r",
+    "glm-4", "internlm", "hermes",
+    # deepseek-v2/v3/chat support tools via the cloud API; deepseek-r1
+    # (reasoning model) does not; handled by the blocklist in the loop.
+    "deepseek-v", "deepseek-chat",
+)
+
 # Hosts whose endpoints natively support OpenAI-style function calling.
 # When the active endpoint is one of these, the agent sends FUNCTION_TOOL_SCHEMAS
 # (so the model emits `tool_calls` directly) instead of relying on the model
@@ -2698,19 +2716,7 @@ async def stream_agent_loop(
             _db.close()
     except Exception as _e:
         logger.debug(f"endpoint supports_tools lookup failed: {_e}")
-    _model_supports_tools = any(kw in _model_lc for kw in (
-        "gpt-4", "gpt-5", "gpt-o", "claude", "gemini", "gemma",
-        "qwen3", "qwen2.5", "mixtral", "mistral", "llama-3.1", "llama-3.2",
-        "llama-3.3", "llama-4",
-        # Local-served models that follow OpenAI-style function calling
-        # via vLLM's `--enable-auto-tool-choice`. Belt-and-suspenders
-        # with the per-endpoint flag above.
-        "minimax", "kimi", "yi-", "phi-3", "phi-4", "command-r",
-        "glm-4", "internlm", "hermes",
-        # deepseek-v2/v3/chat support tools via the cloud API; deepseek-r1
-        # (reasoning model) does not — handled by the blocklist below.
-        "deepseek-v", "deepseek-chat",
-    ))
+    _model_supports_tools = any(kw in _model_lc for kw in _NATIVE_TOOL_MODEL_KEYWORDS)
     # Models known to reject tool schemas at the Ollama/local level even when
     # the endpoint URL would otherwise enable native function calling.
     # The per-endpoint supports_tools flag (True/False) always takes priority
